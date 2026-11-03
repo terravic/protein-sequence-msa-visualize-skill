@@ -27,6 +27,7 @@ from collections import Counter
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional, Tuple
@@ -526,7 +527,11 @@ def analyze_alignment(
         output_json_path.write_text(
             json.dumps(result, indent=2) + "\n", encoding="utf-8"
         )
-        logger.info("Saved MSA analytical metrics to %s", output_json_path)
+        try:
+            rel_out = os.path.relpath(output_json_path, Path.cwd())
+        except ValueError:
+            rel_out = output_json_path.name
+        logger.info("Saved MSA analytical metrics to %s", rel_out)
 
     return result
 

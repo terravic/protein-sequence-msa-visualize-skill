@@ -3,16 +3,17 @@ name: protein-sequence-msa-visualize-skill
 description: >
   Performs multiple sequence alignment (MSA) of protein sequences using EBI
   Clustal Omega and generates interactive standalone HTML dashboards with
-  multi-track sequence viewers, dynamic conservation bars, all-vs-all percent
-  identity heatmaps, and phylogenetic guide trees. Use when you need to align
-  multiple proteins, assess residue conservation, map functional catalytic sites,
-  or evaluate evolutionary similarity. Supports up to 4000 sequences and 4 MB.
+  multi-track sequence viewers, conservation coordinate plots, 3D structural
+  homology diagrams, 2D relationship node maps, all-vs-all percent identity
+  heatmaps, and phylogenetic guide trees. Use when you need to align multiple
+  proteins, assess residue conservation, map functional catalytic sites, or
+  evaluate evolutionary similarity. Supports up to 4000 sequences and 4 MB.
 ---
 
 # Protein Sequence MSA Visualize
 
 ## Overview
-Provides automated multiple sequence alignment (MSA) of protein sequences via the EMBL-EBI Clustal Omega API, coupled with an analytical pipeline that calculates Shannon entropy conservation, pairwise identity matrices (Global, Coverage, Overlap), and consensus sequences. Compiles results into an interactive, standalone HTML dashboard (`dashboard.html`) featuring input sequence composition profiling, a 3D Sequence Homology Network and Conservation Landscape, multi-track sequence viewers, biochemical color schemes (ClustalX, Zappo, Taylor, Hydrophobicity), conservation bar charts, and Newick guide tree dendrograms.
+Provides automated multiple sequence alignment (MSA) of protein sequences via the EMBL-EBI Clustal Omega API, coupled with an analytical pipeline that calculates Shannon entropy conservation, pairwise identity matrices (Global, Coverage, Overlap), and consensus sequences. Compiles results into an interactive, standalone HTML dashboard (`dashboard.html`) adhering to `DESIGN.md`, featuring a single-level bento grid, Light/Dark/System theme tracking, input sequence composition profiling, a 3D Structural Data Diagram (Sequence Homology Network and Conservation Landscape), a 2D Interactive Relationship Node Map, positional conservation coordinate plots, multi-track sequence viewers, biochemical color schemes (Semantic, ClustalX, Zappo, Taylor, Hydrophobicity, Monochromatic), all-vs-all PIM heatmaps, and Newick guide tree cladograms.
 
 ## Prerequisites
 1. **Python Environment**: Python 3.10+ with `polite-http` and `python-dotenv` installed.
@@ -22,18 +23,19 @@ Provides automated multiple sequence alignment (MSA) of protein sequences via th
 ## Core Rules
 - **Execute Utility Scripts**: Always invoke the provided Python scripts in `scripts/`. Do not perform ad-hoc `curl` or unthrottled requests against the EBI API.
 - **Rate Limiting Compliance**: Enforce the 1.0 QPS limit to respect EMBL-EBI service quotas.
-- **Scientific Attribution**: Every report and dashboard must state that the alignment was performed using **EBI Clustal Omega**, citing Sievers et al. (2011) and Madeira et al. (2024).
-- **Computed Data Only**: Report only calculated metrics and alignment columns directly computed from the alignment output.
-- **Interactive UI Delivery**: Process the user's input sequence data first using the Python pipeline (`scripts/run_pipeline.py` or `scripts/generate_dashboard.py`) and save the resulting standalone HTML file to `dashboard.html` so it can be rendered directly in an HTML preview pane or web browser.
+- **Scientific Attribution**: Every report and dashboard must state that the alignment was performed using **EMBL-EBI Clustal Omega**, citing Sievers et al. (2011), Madeira et al. (2024), and Goujon et al. (2010).
+- **Computed Data Only**: Report only calculated metrics, provenance records, and alignment columns directly computed from the workspace alignment output.
+- **Interactive UI Delivery**: Process the user's input sequence data first using the Python pipeline (`scripts/run_pipeline.py` or `scripts/generate_dashboard.py`) and save the resulting standalone HTML file to `dashboard.html` so it can be opened directly from disk or served with live Server-Sent Events (SSE).
 
 ## Interactive Dashboard Architecture
-The generated `dashboard.html` is structured for native HTML/CSS/JS rendering inside an `<iframe>` preview pane or web browser:
-- **Light and Dark Theme Toggle**: Header toggle button (`#toggle-theme-btn`) displaying inline SVG Sun and Moon vector graphics for switching between light and dark themes.
-- **Input Sequences & Residue Composition**: Compares raw unaligned input sequence lengths, alignment gap insertions, GRAVY hydropathy indices, and biochemical class distributions (Hydrophobic, Polar, Basic, Acidic, Special).
-- **3D Sequence Homology Network**: Interactive 3D SVG viewport (`#homology-3d-viewport`) rendering sequences as 3D nodes connected by homology edges scaled by pairwise identity, with mode switching to a **3D Conservation Landscape** ribbon across alignment columns.
-- **Interactive Multi-Track Sequence Alignment Viewer**: Dual-axis scrollable alignment matrix with ClustalX, Zappo, Taylor, Hydrophobicity, and Monochromatic palettes, per-position Shannon entropy bars, regex motif search, and column click inspection.
-- **Pairwise Identity Matrix & Phylogenetic Guide Tree**: Symmetric $N \times N$ heatmap across four identity definitions paired with an interactive SVG Newick cladogram.
-- **Functional Feature & Motif Coordinate Mapper**: Projects 1-based unaligned reference sequence coordinates onto aligned MSA columns.
+The generated `dashboard.html` follows `DESIGN.md` for standalone browser and embedded webview execution:
+- **Light, Dark, and System Theme Selector**: Compact segmented control (`#theme-btn-light`, `#theme-btn-dark`, `#theme-btn-system`) with real-time OS appearance tracking via `window.matchMedia('(prefers-color-scheme: dark)')`, `localStorage` persistence, and host OS `system_theme` fallback.
+- **Input Sequences & Residue Composition**: Compares unaligned input sequence lengths, alignment gap insertions, GRAVY hydropathy indices, semantic homology states, and biochemical class proportions (Hydrophobic, Polar, Basic, Acidic, Special).
+- **Structural Data Diagram & Relationship Node Map**: Interactive 3D SVG viewport (`#homology-3d-viewport`) switching between a **3D Sequence Homology Network** and **3D Conservation Landscape** alongside a deterministic 2D **Interactive Relationship Node Map** (`#relationship-node-map-svg`).
+- **Positional Conservation & Entropy Profile**: Quantitative 2D coordinate plot (`#conservation-chart-svg`) displaying per-column conservation ($C_j$), normalized Shannon entropy ($H_j$), invariant residues, and projected active sites.
+- **Multi-Track Sequence Alignment Viewer**: Dual-axis scrollable alignment matrix with Semantic, ClustalX, Zappo, Taylor, Hydrophobicity, and Monochromatic palettes, per-position conservation bars, regex motif search, and column click telemetry inspection.
+- **Pairwise Identity Matrix & Phylogenetic Guide Tree**: Symmetric $N \times N$ heatmap transitioning smoothly from the active surface tone through Vibrant Teal (`#0D9488`) and Vivid Indigo (`#4F46E5`) to Deep Rose (`#E11D48`), paired with an interactive SVG Newick cladogram.
+- **Functional Site Coordinate Projections & Validation Records**: Maps 1-based unaligned reference sequence coordinates onto aligned MSA columns and reports workspace validation guards.
 
 ## Workflows
 
@@ -52,7 +54,7 @@ python3 scripts/run_pipeline.py <INPUT_FASTA> \
 
 Offline synthetic mock mode (for sandboxed testing without external network access):
 ```bash
-python3 scripts/run_pipeline.py sample_data/sample_globins.fasta -o ./output/mock_globins/ --mock
+python3 scripts/run_pipeline.py sample_data/sample_globins.fasta -o output/mock_globins/ --mock
 ```
 
 ### 2. Modular Subcommands
@@ -65,5 +67,5 @@ python3 scripts/msa_align.py input.fasta -o output/aligned.fa --output-pim outpu
 python3 scripts/analyze_msa.py --alignment output/aligned.fa --output-json output/metrics.json
 
 # Step 3: Generate standalone HTML dashboard
-python3 scripts/generate_dashboard.py --alignment output/aligned.fa --metrics output/metrics.json --pim output/matrix.pim --tree output/tree.dnd -o output/dashboard.html
+python3 scripts/generate_dashboard.py --alignment output/aligned.fa --metrics output/metrics.json --pim output/matrix.pim --tree output/tree.dnd -o dashboard.html
 ```

@@ -4,14 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="Interactive Multiple Sequence Alignment (MSA) Dashboard powered by EMBL-EBI Clustal Omega." />
-  <title>Globin Family MSA &amp; Functional Site Dashboard — Protein MSA Analysis</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..600&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
+  <title>Globin Family MSA &amp; Functional Site Dashboard - Protein MSA Analysis</title>
   <style>
 :root,
 [data-theme="light"] {
-  --bg-canvas: #FAFAF9;
+  --bg-base: #FAFAF9;
   --bg-surface: #FFFFFF;
   --border-color: #E7E5E4;
   --text-primary: #1C1917;
@@ -28,9 +25,9 @@
   --viz-rose: #E11D48;
 
   /* Typography Hierarchy (DESIGN.md Section 1) */
-  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", "Geist Sans", system-ui, sans-serif;
   --font-display: "Instrument Serif", Georgia, "Times New Roman", serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-mono: "IBM Plex Mono", "Geist Mono", ui-monospace, Menlo, Consolas, monospace;
 
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -39,7 +36,7 @@
 }
 
 [data-theme="dark"] {
-  --bg-canvas: #0D0E11;
+  --bg-base: #0D0E11;
   --bg-surface: #16171D;
   --border-color: #292A30;
   --text-primary: #ECE8E2;
@@ -59,7 +56,7 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 14px;
@@ -157,7 +154,7 @@ pre {
 .theme-segmented-control {
   display: inline-flex;
   align-items: center;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
   padding: 2px;
@@ -305,7 +302,7 @@ pre {
 }
 
 .control-input {
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-primary);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
@@ -356,7 +353,7 @@ pre {
 }
 
 .action-btn-secondary {
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-primary);
   border: 1px solid var(--border-color);
 }
@@ -378,7 +375,7 @@ pre {
   font-weight: 500;
   letter-spacing: 0.03em;
   border: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-secondary);
 }
 
@@ -391,7 +388,7 @@ pre {
 .state-nominal {
   color: var(--text-secondary);
   border-color: var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
 }
 
 .state-comparison {
@@ -415,7 +412,7 @@ pre {
 .status-strip {
   padding: 8px 20px;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   font-family: var(--font-mono);
   font-size: 0.78rem;
   color: var(--text-primary);
@@ -457,7 +454,7 @@ pre {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--text-secondary);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
 }
 
 .input-profile-row {
@@ -520,15 +517,6 @@ pre {
   height: 380px;
   background-color: var(--bg-surface);
   overflow: hidden;
-}
-
-#homology-webgl-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
-  pointer-events: none;
 }
 
 #homology-3d-viewport,
@@ -634,7 +622,7 @@ pre {
   display: flex;
   align-items: center;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
 }
 
 .msa-ruler-label {
@@ -688,7 +676,7 @@ pre {
   display: flex;
   height: 26px;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
 }
 
 .msa-ruler-tick {
@@ -770,7 +758,7 @@ pre {
 .msa-consensus-track {
   display: flex;
   height: 28px;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   border-top: 1px solid var(--border-color);
 }
 
@@ -778,7 +766,7 @@ pre {
 .pane-substrip {
   padding: 13px 20px;
   border-top: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   font-size: 0.79rem;
   color: var(--text-secondary);
 }
@@ -811,7 +799,7 @@ pre {
   gap: 12px;
   padding: 10px 20px;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   font-size: 0.78rem;
 }
 
@@ -868,7 +856,7 @@ pre {
 }
 
 .pim-table th {
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-secondary);
   font-weight: 500;
 }
@@ -892,7 +880,7 @@ pre {
 .newick-raw-details {
   border-top: 1px solid var(--border-color);
   padding: 10px 20px;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   font-size: 0.78rem;
   color: var(--text-secondary);
 }
@@ -976,7 +964,7 @@ pre {
 
 .disclaimer-note {
   padding: 11px 14px;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
@@ -993,9 +981,9 @@ pre {
         <p class="header-meta">
           <span>EMBL-EBI Clustal Omega</span>
           <span class="meta-divider">/</span>
-          <span class="mono-inline">5 Sequences &middot; 165 Aligned Columns</span>
+          <span class="mono-inline">5 Sequences | 165 Aligned Columns</span>
           <span class="meta-divider">/</span>
-          <span class="mono-inline">2026-11-03T14:11:54Z</span>
+          <span class="mono-inline">2026-11-03T14:40:42Z</span>
           <span id="runtime-stream-status" class="state-token state-nominal">OFFLINE BUNDLE</span>
         </p>
       </div>
@@ -1041,7 +1029,7 @@ pre {
       <div class="kpi-cell">
         <div class="kpi-label">Mean Global Identity</div>
         <div class="kpi-value">16.61%</div>
-        <div class="kpi-sub">Cov 19.06% &middot; Ovl 18.41%</div>
+        <div class="kpi-sub">Cov 19.06% | Ovl 18.41%</div>
       </div>
       <div class="kpi-cell">
         <div class="kpi-label">Mean Conservation</div>
@@ -1097,7 +1085,7 @@ pre {
         <div class="pane-header">
           <div class="pane-heading-group">
             <h2 class="pane-title">Structural Data Diagram</h2>
-            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with WebGL and software projection fallback</p>
+            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with deterministic software perspective projection</p>
           </div>
           <div class="toolbar-controls">
             <label class="control-label" for="view-3d-mode-select">Projection
@@ -1115,7 +1103,6 @@ pre {
         </div>
         <div class="structural-split-grid">
           <div class="viewport-stage">
-            <canvas id="homology-webgl-canvas" aria-hidden="true"></canvas>
             <svg id="homology-3d-viewport" viewBox="0 0 640 380" preserveAspectRatio="xMidYMid meet">
 <line x1="425.0" y1="197.7" x2="360.9" y2="109.5" stroke="rgba(13, 148, 136, 0.48)" stroke-width="1.91" />
 <text x="397.0" y="150.6" fill="var(--text-secondary, #787774)" font-size="10" font-family="IBM Plex Mono, monospace">45.8%</text>
@@ -1137,7 +1124,7 @@ pre {
 <text x="313.5" y="309.3" fill="var(--text-primary, #1C1917)" font-size="11.5" font-weight="500" font-family="IBM Plex Mono, monospace">NGB_HUMAN (147aa)</text>
             </svg>
             <div class="viewport-hud">
-              <span>Drag: Orbit &middot; Scroll: Zoom &middot; Click: Select</span>
+              <span>Drag: Orbit | Scroll: Zoom | Click: Select</span>
               <span id="renderer-3d-mode-label">SVG Software Projection</span>
             </div>
           </div>
@@ -1152,10 +1139,10 @@ pre {
               <div class="side-block-heading">Semantic Node States</div>
               <div style="display:flex;flex-direction:column;gap:5px;font-size:0.75rem;color:var(--text-secondary);">
                 <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Validated Reference Anchor</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Primary Homolog (&ge;40%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Paralog Group (25–40%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Intermediate (18–25%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Distant Outlier (&lt;18%)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Primary Homolog (40%+)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Paralog Group (25-40%)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Intermediate (18-25%)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Distant Outlier (under 18%)</span>
               </div>
             </div>
           </aside>
@@ -1175,7 +1162,7 @@ pre {
         <div class="viewport-stage">
           <svg id="relationship-node-map-svg" viewBox="0 0 540 380" preserveAspectRatio="xMidYMid meet"></svg>
           <div class="viewport-hud">
-            <span>Drag Background: Pan &middot; Scroll: Zoom &middot; Click Node: Highlight</span>
+            <span>Drag Background: Pan | Scroll: Zoom | Click Node: Highlight</span>
             <span>Coverage Identity Topology</span>
           </div>
         </div>
@@ -1253,7 +1240,7 @@ pre {
 
   <div id="column-inspector-drawer" class="pane-substrip">
     <div class="inspector-header">
-      <span id="inspector-title" class="inspector-title">Column Telemetry Inspector — Select any alignment column or conservation bar</span>
+      <span id="inspector-title" class="inspector-title">Column Telemetry Inspector - Select any alignment column or conservation bar</span>
       <span id="inspector-badge" class="state-token state-nominal">READY</span>
     </div>
     <div id="inspector-body" class="inspector-body">
@@ -1267,7 +1254,7 @@ pre {
     <div class="pane-header">
       <div class="pane-heading-group">
         <h2 class="pane-title">Pairwise Identity Matrix</h2>
-        <p class="pane-subtitle">Symmetric N&times;N homology heatmap across four sequence identity definitions</p>
+        <p class="pane-subtitle">Symmetric N x N homology heatmap across four sequence identity definitions</p>
       </div>
       <div class="toolbar-controls">
         <label class="control-label" for="pim-metric-select">Denominator
@@ -1402,7 +1389,7 @@ pre {
                 <tr><td><strong>ALIGNMENT_PARITY</strong></td><td style='color:var(--text-secondary);'>5 sequences uniform at L=165 cols</td><td><span class='state-token state-validated'>VALIDATED</span></td></tr>
 <tr><td><strong>INVARIANT_SITES</strong></td><td style='color:var(--text-secondary);'>6 strictly conserved columns (3.64%)</td><td><span class='state-token state-validated'>PASS</span></td></tr>
 <tr><td><strong>FEATURE_PROJECTION</strong></td><td style='color:var(--text-secondary);'>Coordinate mapping (sp|P69905|HBA_HUMAN)</td><td><span class='state-token state-validated'>3 / 3 MAPPED</span></td></tr>
-<tr><td><strong>SOURCE_PROVENANCE</strong></td><td style='color:var(--text-secondary);'>Artifact sample_alignment_result.fa · EMBL-EBI Clustal Omega (1.0 QPS polite-http)</td><td><span class='state-token state-nominal'>NOMINAL</span></td></tr>
+<tr><td><strong>SOURCE_PROVENANCE</strong></td><td style='color:var(--text-secondary);'>Artifact sample_alignment_result.fa | EMBL-EBI Clustal Omega (1.0 QPS polite-http)</td><td><span class='state-token state-nominal'>NOMINAL</span></td></tr>
 <tr><td><strong>HOST_THEME_FALLBACK</strong></td><td style='color:var(--text-secondary);'>OS preference resolved to &#x27;dark&#x27; + live matchMedia listener</td><td><span class='state-token state-nominal'>DARK</span></td></tr>
               </tbody>
             </table>
@@ -1424,7 +1411,7 @@ pre {
     </footer>
   </main>
 
-  <script id="msa-data" type="application/json">{"title":"Globin Family MSA & Functional Site Dashboard","generated_at":"2026-11-03T14:11:54Z","system_theme":"dark","summary":{"num_sequences":5,"alignment_length":165,"invariant_columns":6,"conservation_index":3.64,"conservation_index_ratio":0.0364,"mean_conservation_score":0.5438,"mean_gap_rate":0.1103,"mean_global_identity":16.61,"mean_coverage_identity":19.06,"mean_overlap_identity":18.41,"consensus_sequence":"M++l+p.+.++V+++WgkV.a+++e+G.e+l.Rlf+.+P.t..+F..f+.l.+++++..s..+k.Hg+KV+.a+..++.+++.+.+++..L...H+.k.++....+.++...l+++l+.++p.+f...+.a+++k++a.v..+++.ky+++++++----------"},"node_states":[{"id":"sp|P69905|HBA_HUMAN","short_name":"HBA_HUMAN","index":0,"color":"#059669","category":"VALIDATED REF","severity":"validated","max_pairwise_identity":43.66,"mean_pairwise_identity":26.2,"total_sequences":5},{"id":"sp|P68871|HBB_HUMAN","short_name":"HBB_HUMAN","index":1,"color":"#0D9488","category":"PRIMARY HOMOLOG","severity":"nominal","max_pairwise_identity":43.66,"mean_pairwise_identity":25.98,"total_sequences":5},{"id":"sp|P02144|MYG_HUMAN","short_name":"MYG_HUMAN","index":2,"color":"#4F46E5","category":"PARALOG GROUP","severity":"comparison","max_pairwise_identity":26.06,"mean_pairwise_identity":21.23,"total_sequences":5},{"id":"sp|P02238|LGB1_SOYBN","short_name":"LGB1_SOYBN","index":3,"color":"#D97706","category":"INTERMEDIATE","severity":"warning","max_pairwise_identity":19.44,"mean_pairwise_identity":17.53,"total_sequences":5},{"id":"sp|Q9NPG2|NGB_HUMAN","short_name":"NGB_HUMAN","index":4,"color":"#E11D48","category":"DISTANT OUTLIER","severity":"critical","max_pairwise_identity":16.33,"mean_pairwise_identity":15.72,"total_sequences":5}],"nodes_3d":[{"index":0,"id":"sp|P69905|HBA_HUMAN","label":"HBA_HUMAN","length":142,"x":100.413,"y":-1.049,"z":18.89,"color":"#059669","category":"VALIDATED REF"},{"index":1,"id":"sp|P68871|HBB_HUMAN","label":"HBB_HUMAN","length":147,"x":14.703,"y":-73.32,"z":69.389,"color":"#0D9488","category":"PRIMARY HOMOLOG"},{"index":2,"id":"sp|P02144|MYG_HUMAN","label":"MYG_HUMAN","length":154,"x":-55.543,"y":68.381,"z":67.699,"color":"#4F46E5","category":"PARALOG GROUP"},{"index":3,"id":"sp|P02238|LGB1_SOYBN","label":"LGB1_SOYBN","length":144,"x":-77.665,"y":-69.26,"z":-66.693,"color":"#D97706","category":"INTERMEDIATE"},{"index":4,"id":"sp|Q9NPG2|NGB_HUMAN","label":"NGB_HUMAN","length":147,"x":18.085,"y":75.7,"z":-89.29,"color":"#E11D48","category":"DISTANT OUTLIER"}],"validation_records":[{"check":"ALIGNMENT_PARITY","detail":"5 sequences uniform at L=165 cols","status":"VALIDATED","severity":"validated"},{"check":"INVARIANT_SITES","detail":"6 strictly conserved columns (3.64%)","status":"PASS","severity":"validated"},{"check":"FEATURE_PROJECTION","detail":"Coordinate mapping (sp|P69905|HBA_HUMAN)","status":"3 / 3 MAPPED","severity":"validated"},{"check":"SOURCE_PROVENANCE","detail":"Artifact sample_alignment_result.fa \u00b7 EMBL-EBI Clustal Omega (1.0 QPS polite-http)","status":"NOMINAL","severity":"nominal"},{"check":"HOST_THEME_FALLBACK","detail":"OS preference resolved to 'dark' + live matchMedia listener","status":"DARK","severity":"nominal"}],"input_profiles":[{"id":"sp|P69905|HBA_HUMAN","short_name":"HBA_HUMAN","description":"sp|P69905|HBA_HUMAN Hemoglobin subunit alpha OS=Homo sapiens OX=9606 GN=HBA1 PE=1 SV=2","unaligned_length":142,"aligned_length":165,"inserted_gaps":23,"gravy_hydropathy":0.048,"category":"VALIDATED REF","severity":"validated","node_color":"#059669","max_pairwise_identity":43.66,"composition_pct":{"hydrophobic":46.5,"polar":17.6,"acidic":8.5,"basic":16.9,"special":10.6}},{"id":"sp|P68871|HBB_HUMAN","short_name":"HBB_HUMAN","description":"sp|P68871|HBB_HUMAN Hemoglobin subunit beta OS=Homo sapiens OX=9606 GN=HBB PE=1 SV=2","unaligned_length":147,"aligned_length":165,"inserted_gaps":18,"gravy_hydropathy":0.014,"category":"PRIMARY HOMOLOG","severity":"nominal","node_color":"#0D9488","max_pairwise_identity":43.66,"composition_pct":{"hydrophobic":44.9,"polar":14.3,"acidic":10.2,"basic":15.6,"special":15.0}},{"id":"sp|P02144|MYG_HUMAN","short_name":"MYG_HUMAN","description":"sp|P02144|MYG_HUMAN Myoglobin OS=Homo sapiens OX=9606 GN=MB PE=1 SV=2","unaligned_length":154,"aligned_length":165,"inserted_gaps":11,"gravy_hydropathy":-0.476,"category":"PARALOG GROUP","severity":"comparison","node_color":"#4F46E5","max_pairwise_identity":26.06,"composition_pct":{"hydrophobic":38.3,"polar":13.6,"acidic":14.3,"basic":20.1,"special":13.6}},{"id":"sp|P02238|LGB1_SOYBN","short_name":"LGB1_SOYBN","description":"sp|P02238|LGB1_SOYBN Leghemoglobin-A OS=Glycine max OX=3847 GN=LBA PE=1 SV=2","unaligned_length":144,"aligned_length":165,"inserted_gaps":21,"gravy_hydropathy":0.024,"category":"INTERMEDIATE","severity":"warning","node_color":"#D97706","max_pairwise_identity":19.44,"composition_pct":{"hydrophobic":49.3,"polar":17.4,"acidic":11.8,"basic":13.2,"special":8.3}},{"id":"sp|Q9NPG2|NGB_HUMAN","short_name":"NGB_HUMAN","description":"sp|Q9NPG2|NGB_HUMAN Neuroglobin OS=Homo sapiens OX=9606 GN=NGB PE=1 SV=1","unaligned_length":147,"aligned_length":165,"inserted_gaps":18,"gravy_hydropathy":-0.076,"category":"DISTANT OUTLIER","severity":"critical","node_color":"#E11D48","max_pairwise_identity":16.33,"composition_pct":{"hydrophobic":43.5,"polar":18.4,"acidic":12.2,"basic":12.2,"special":13.6}}],"sequences":[{"id":"sp|P69905|HBA_HUMAN","description":"sp|P69905|HBA_HUMAN Hemoglobin subunit alpha OS=Homo sapiens OX=9606 GN=HBA1 PE=1 SV=2","aligned_sequence":"MV-LSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHF-DLS-----HGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR----------------","unaligned_length":142,"aligned_length":165,"gap_count":23},{"id":"sp|P68871|HBB_HUMAN","description":"sp|P68871|HBB_HUMAN Hemoglobin subunit beta OS=Homo sapiens OX=9606 GN=HBB PE=1 SV=2","aligned_sequence":"MVHLTPEEKSAVTALWGKV--NVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFSDGLAHLDNLKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH----------------","unaligned_length":147,"aligned_length":165,"gap_count":18},{"id":"sp|P02144|MYG_HUMAN","description":"sp|P02144|MYG_HUMAN Myoglobin OS=Homo sapiens OX=9606 GN=MB PE=1 SV=2","aligned_sequence":"M-GLSDGEWQLVLNVWGKVEADIPGHGQEVLIRLFKGHPETLEKFDKFKHLKSEDEMKASEDLKKHGATVLTALGGILKKKGHHEAEIKPLAQSHATKHKIPVKYLEFISECIIQVLQSKHPGDFGADAQGAMNKALELFRKDMASNYKELGFQG----------","unaligned_length":154,"aligned_length":165,"gap_count":11},{"id":"sp|P02238|LGB1_SOYBN","description":"sp|P02238|LGB1_SOYBN Leghemoglobin-A OS=Glycine max OX=3847 GN=LBA PE=1 SV=2","aligned_sequence":"MGAFTEKQEALVSSSWEAFKANIPQYSVVFYTSILEKAPAAKDLFSFL-ANGVD---PTNPKLTGHAEKLFALVRDSAGQLKASGTVVADAALGHVHAQKAVTDPQFVVVKEALLKTIKAAVGDKWSDELSRAWEVAYDELAAAIKKA-----------------","unaligned_length":144,"aligned_length":165,"gap_count":21},{"id":"sp|Q9NPG2|NGB_HUMAN","description":"sp|Q9NPG2|NGB_HUMAN Neuroglobin OS=Homo sapiens OX=9606 GN=NGB PE=1 SV=1","aligned_sequence":"MERPEPELIRQS---WRAVSRSPLEHGTVLFARLFALEPDLLPLFQYNCRQFSSPEDCLSSPEFLHIRKVMLVIDAAVTNVEDLSSLEEYLGRKHRAVGVKLSSFSTVGESLLYMLEKCLGPAFTPATRAAWSQLYGAVVQAMSRGWDGE---------------","unaligned_length":147,"aligned_length":165,"gap_count":18}],"columns":[[0,1,0.0,1.0,0.0,"M","M",1.0,1,{"M":5}],[1,2,1.5,0.5223,0.2,"+","V",0.4,0,{"E":1,"G":1,"V":2}],[2,3,2.0,0.4298,0.2,"+","A",0.2,0,{"A":1,"G":1,"H":1,"R":1}],[3,4,1.371,0.6828,0.0,"l","L",0.6,0,{"F":1,"L":3,"P":1}],[4,5,1.5219,0.6479,0.0,"+","S",0.4,0,{"E":1,"S":2,"T":2}],[5,6,1.371,0.6828,0.0,"p","P",0.6,0,{"D":1,"E":1,"P":3}],[6,7,1.9219,0.5553,0.0,".","E",0.4,0,{"A":1,"E":2,"G":1,"K":1}],[7,8,1.9219,0.5553,0.0,"+","E",0.4,0,{"D":1,"E":2,"L":1,"Q":1}],[8,9,1.9219,0.5553,0.0,".","K",0.4,0,{"E":1,"I":1,"K":2,"W":1}],[9,10,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"Q":1,"R":1,"S":1,"T":1}],[10,11,1.9219,0.5553,0.0,"+","L",0.4,0,{"A":1,"L":2,"N":1,"Q":1}],[11,12,0.7219,0.833,0.0,"V","V",0.8,0,{"S":1,"V":4}],[12,13,2.0,0.4298,0.2,"+","K",0.2,0,{"K":1,"L":1,"S":1,"T":1}],[13,14,1.5,0.5223,0.2,"+","A",0.4,0,{"A":2,"N":1,"S":1}],[14,15,2.0,0.4298,0.2,"+","A",0.2,0,{"A":1,"L":1,"S":1,"V":1}],[15,16,0.0,1.0,0.0,"W","W",1.0,1,{"W":5}],[16,17,1.371,0.6828,0.0,"g","G",0.6,0,{"E":1,"G":3,"R":1}],[17,18,0.971,0.7753,0.0,"k","K",0.6,0,{"A":2,"K":3}],[18,19,0.7219,0.833,0.0,"V","V",0.8,0,{"F":1,"V":4}],[19,20,2.0,0.4298,0.2,".","E",0.2,0,{"E":1,"G":1,"K":1,"S":1}],[20,21,0.8113,0.6498,0.2,"a","A",0.6,0,{"A":3,"R":1}],[21,22,1.9219,0.5553,0.0,"+","N",0.4,0,{"D":1,"H":1,"N":2,"S":1}],[22,23,1.9219,0.5553,0.0,"+","I",0.4,0,{"A":1,"I":2,"P":1,"V":1}],[23,24,1.9219,0.5553,0.0,"+","P",0.4,0,{"D":1,"G":1,"L":1,"P":2}],[24,25,1.371,0.6828,0.0,"e","E",0.6,0,{"E":3,"G":1,"Q":1}],[25,26,1.5219,0.6479,0.0,"+","H",0.4,0,{"H":2,"V":1,"Y":2}],[26,27,0.7219,0.833,0.0,"G","G",0.8,0,{"G":4,"S":1}],[27,28,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"G":1,"Q":1,"T":1,"V":1}],[28,29,0.971,0.7753,0.0,"e","E",0.6,0,{"E":3,"V":2}],[29,30,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"F":1,"L":1,"V":1}],[30,31,1.371,0.6828,0.0,"l","L",0.6,0,{"F":1,"L":3,"Y":1}],[31,32,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"E":1,"G":1,"I":1,"T":1}],[32,33,0.7219,0.833,0.0,"R","R",0.8,0,{"R":4,"S":1}],[33,34,1.371,0.6828,0.0,"l","L",0.6,0,{"I":1,"L":3,"M":1}],[34,35,0.971,0.7753,0.0,"f","F",0.6,0,{"F":3,"L":2}],[35,36,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"E":1,"K":1,"L":1,"V":1}],[36,37,2.3219,0.4628,0.0,".","G",0.2,0,{"G":1,"K":1,"L":1,"S":1,"V":1}],[37,38,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"E":1,"F":1,"H":1,"Y":1}],[38,39,0.0,1.0,0.0,"P","P",1.0,1,{"P":5}],[39,40,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"D":1,"E":1,"T":1,"W":1}],[40,41,1.371,0.6828,0.0,"t","T",0.6,0,{"A":1,"L":1,"T":3}],[41,42,1.5219,0.6479,0.0,".","K",0.4,0,{"K":2,"L":2,"Q":1}],[42,43,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"E":1,"P":1,"R":1,"T":1}],[43,44,1.9219,0.5553,0.0,"+","L",0.4,0,{"F":1,"K":1,"L":2,"Y":1}],[44,45,0.0,1.0,0.0,"F","F",1.0,1,{"F":5}],[45,46,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"E":1,"P":1,"Q":1,"S":1}],[46,47,2.3219,0.4628,0.0,".","F",0.2,0,{"F":1,"H":1,"K":1,"S":1,"Y":1}],[47,48,1.371,0.6828,0.0,"f","F",0.6,0,{"F":3,"L":1,"N":1}],[48,49,1.585,0.38,0.4,"+","C",0.2,0,{"C":1,"G":1,"K":1}],[49,50,1.9219,0.5553,0.0,".","D",0.4,0,{"A":1,"D":2,"H":1,"R":1}],[50,51,1.371,0.6828,0.0,"l","L",0.6,0,{"L":3,"N":1,"Q":1}],[51,52,1.9219,0.5553,0.0,".","S",0.4,0,{"F":1,"G":1,"K":1,"S":2}],[52,53,1.5,0.5223,0.2,"+","S",0.4,0,{"S":2,"T":1,"V":1}],[53,54,2.0,0.4298,0.2,"+","D",0.2,0,{"D":1,"E":1,"P":1,"S":1}],[54,55,0.9183,0.4725,0.4,"+","D",0.4,0,{"D":2,"P":1}],[55,56,0.9183,0.4725,0.4,"+","E",0.4,0,{"A":1,"E":2}],[56,57,1.585,0.38,0.4,"+","D",0.2,0,{"D":1,"M":1,"V":1}],[57,58,2.3219,0.4628,0.0,".","C",0.2,0,{"C":1,"H":1,"K":1,"M":1,"P":1}],[58,59,1.9219,0.5553,0.0,".","G",0.4,0,{"A":1,"G":2,"L":1,"T":1}],[59,60,0.971,0.7753,0.0,"s","S",0.6,0,{"N":2,"S":3}],[60,61,1.9219,0.5553,0.0,".","P",0.4,0,{"A":1,"E":1,"P":2,"S":1}],[61,62,1.9219,0.5553,0.0,".","K",0.4,0,{"D":1,"K":2,"P":1,"Q":1}],[62,63,1.5219,0.6479,0.0,"+","L",0.4,0,{"E":1,"L":2,"V":2}],[63,64,1.371,0.6828,0.0,"k","K",0.6,0,{"F":1,"K":3,"T":1}],[64,65,1.9219,0.5553,0.0,".","G",0.4,0,{"A":1,"G":2,"K":1,"L":1}],[65,66,0.0,1.0,0.0,"H","H",1.0,1,{"H":5}],[66,67,1.371,0.6828,0.0,"g","G",0.6,0,{"A":1,"G":3,"I":1}],[67,68,1.9219,0.5553,0.0,"+","K",0.4,0,{"A":1,"E":1,"K":2,"R":1}],[68,69,0.7219,0.833,0.0,"K","K",0.8,0,{"K":4,"T":1}],[69,70,0.7219,0.833,0.0,"V","V",0.8,0,{"L":1,"V":4}],[70,71,1.9219,0.5553,0.0,"+","L",0.4,0,{"A":1,"F":1,"L":2,"M":1}],[71,72,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"D":1,"G":1,"L":1,"T":1}],[72,73,1.371,0.6828,0.0,"a","A",0.6,0,{"A":3,"L":1,"V":1}],[73,74,1.9219,0.5553,0.0,"+","L",0.4,0,{"F":1,"I":1,"L":2,"V":1}],[74,75,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"G":1,"R":1,"S":1,"T":1}],[75,76,1.9219,0.5553,0.0,".","D",0.4,0,{"A":1,"D":2,"G":1,"N":1}],[76,77,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"G":1,"I":1,"S":1}],[77,78,1.5219,0.6479,0.0,"+","L",0.4,0,{"A":1,"L":2,"V":2}],[78,79,1.9219,0.5553,0.0,".","A",0.4,0,{"A":2,"G":1,"K":1,"T":1}],[79,80,1.9219,0.5553,0.0,"+","H",0.4,0,{"H":2,"K":1,"N":1,"Q":1}],[80,81,1.5219,0.6479,0.0,"+","L",0.4,0,{"K":1,"L":2,"V":2}],[81,82,1.9219,0.5553,0.0,"+","D",0.4,0,{"D":2,"E":1,"G":1,"K":1}],[82,83,1.9219,0.5553,0.0,".","D",0.4,0,{"A":1,"D":2,"H":1,"N":1}],[83,84,1.9219,0.5553,0.0,"+","L",0.4,0,{"H":1,"L":2,"M":1,"S":1}],[84,85,2.3219,0.4628,0.0,".","E",0.2,0,{"E":1,"G":1,"K":1,"P":1,"S":1}],[85,86,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"G":1,"N":1,"S":1,"T":1}],[86,87,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"E":1,"L":1,"T":1,"V":1}],[87,88,2.3219,0.4628,0.0,"+","E",0.2,0,{"E":1,"F":1,"I":1,"L":1,"V":1}],[88,89,1.9219,0.5553,0.0,".","A",0.4,0,{"A":2,"E":1,"K":1,"S":1}],[89,90,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"D":1,"P":1,"T":1,"Y":1}],[90,91,0.7219,0.833,0.0,"L","L",0.8,0,{"A":1,"L":4}],[91,92,1.5219,0.6479,0.0,".","A",0.4,0,{"A":2,"G":1,"S":2}],[92,93,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"E":1,"L":1,"Q":1,"R":1}],[93,94,1.9219,0.5553,0.0,".","L",0.4,0,{"G":1,"K":1,"L":2,"S":1}],[94,95,0.0,1.0,0.0,"H","H",1.0,1,{"H":5}],[95,96,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"C":1,"R":1,"V":1}],[96,97,1.9219,0.5553,0.0,".","H",0.4,0,{"A":1,"D":1,"H":2,"T":1}],[97,98,1.371,0.6828,0.0,"k","K",0.6,0,{"A":1,"K":3,"V":1}],[98,99,1.9219,0.5553,0.0,".","L",0.4,0,{"G":1,"H":1,"L":2,"Q":1}],[99,100,1.9219,0.5553,0.0,"+","K",0.4,0,{"H":1,"K":2,"R":1,"V":1}],[100,101,1.9219,0.5553,0.0,"+","V",0.4,0,{"A":1,"I":1,"K":1,"V":2}],[101,102,1.9219,0.5553,0.0,".","D",0.4,0,{"D":2,"L":1,"P":1,"V":1}],[102,103,1.9219,0.5553,0.0,".","P",0.4,0,{"P":2,"S":1,"T":1,"V":1}],[103,104,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"E":1,"K":1,"S":1,"V":1}],[104,105,1.9219,0.5553,0.0,".","N",0.4,0,{"F":1,"N":2,"P":1,"Y":1}],[105,106,1.9219,0.5553,0.0,"+","F",0.4,0,{"F":2,"L":1,"Q":1,"S":1}],[106,107,2.3219,0.4628,0.0,".","E",0.2,0,{"E":1,"F":1,"K":1,"R":1,"T":1}],[107,108,1.5219,0.6479,0.0,"+","L",0.4,0,{"F":1,"L":2,"V":2}],[108,109,1.9219,0.5553,0.0,"+","L",0.4,0,{"G":1,"I":1,"L":2,"V":1}],[109,110,1.9219,0.5553,0.0,".","S",0.4,0,{"E":1,"G":1,"S":2,"V":1}],[110,111,2.3219,0.4628,0.0,".","E",0.2,0,{"E":1,"H":1,"K":1,"N":1,"S":1}],[111,112,1.9219,0.5553,0.0,".","C",0.4,0,{"C":2,"E":1,"L":1,"V":1}],[112,113,1.371,0.6828,0.0,"l","L",0.6,0,{"A":1,"I":1,"L":3}],[113,114,1.9219,0.5553,0.0,"+","L",0.4,0,{"I":1,"L":2,"V":1,"Y":1}],[114,115,2.3219,0.4628,0.0,"+","C",0.2,0,{"C":1,"L":1,"M":1,"Q":1,"V":1}],[115,116,1.9219,0.5553,0.0,"+","V",0.4,0,{"K":1,"L":1,"T":1,"V":2}],[116,117,1.371,0.6828,0.0,"l","L",0.6,0,{"E":1,"L":3,"T":1}],[117,118,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"I":1,"K":1,"Q":1}],[118,119,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"C":1,"H":1,"K":1,"S":1}],[119,120,1.9219,0.5553,0.0,"+","H",0.4,0,{"A":1,"H":2,"K":1,"L":1}],[120,121,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"F":1,"G":1,"H":1,"L":1}],[121,122,1.371,0.6828,0.0,"p","P",0.6,0,{"G":1,"P":3,"V":1}],[122,123,1.5219,0.6479,0.0,".","A",0.4,0,{"A":2,"G":2,"K":1}],[123,124,1.5219,0.6479,0.0,"+","D",0.4,0,{"D":2,"E":2,"F":1}],[124,125,1.371,0.6828,0.0,"f","F",0.6,0,{"F":3,"K":1,"T":1}],[125,126,1.9219,0.5553,0.0,".","T",0.4,0,{"G":1,"P":1,"T":2,"W":1}],[126,127,1.5219,0.6479,0.0,".","A",0.4,0,{"A":2,"P":2,"S":1}],[127,128,1.9219,0.5553,0.0,".","D",0.4,0,{"A":1,"D":2,"P":1,"T":1}],[128,129,1.9219,0.5553,0.0,"+","V",0.4,0,{"A":1,"E":1,"R":1,"V":2}],[129,130,1.9219,0.5553,0.0,".","Q",0.4,0,{"A":1,"H":1,"L":1,"Q":2}],[130,131,1.371,0.6828,0.0,"a","A",0.6,0,{"A":3,"G":1,"S":1}],[131,132,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"R":1,"S":1,"W":1}],[132,133,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"L":1,"M":1,"S":1,"Y":1}],[133,134,1.9219,0.5553,0.0,"+","Q",0.4,0,{"D":1,"N":1,"Q":2,"W":1}],[134,135,1.371,0.6828,0.0,"k","K",0.6,0,{"E":1,"K":3,"L":1}],[135,136,1.9219,0.5553,0.0,"+","V",0.4,0,{"A":1,"F":1,"V":2,"Y":1}],[136,137,1.9219,0.5553,0.0,"+","L",0.4,0,{"A":1,"G":1,"L":2,"V":1}],[137,138,1.371,0.6828,0.0,"a","A",0.6,0,{"A":3,"E":1,"Y":1}],[138,139,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"G":1,"L":1,"S":1,"V":1}],[139,140,1.371,0.6828,0.0,"v","V",0.6,0,{"E":1,"F":1,"V":3}],[140,141,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"L":1,"Q":1,"R":1,"S":1}],[141,142,1.9219,0.5553,0.0,".","A",0.4,0,{"A":2,"K":1,"N":1,"T":1}],[142,143,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"D":1,"M":1,"V":1}],[143,144,1.9219,0.5553,0.0,"+","L",0.4,0,{"A":1,"L":2,"M":1,"S":1}],[144,145,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"I":1,"R":1,"T":1}],[145,146,1.9219,0.5553,0.0,".","S",0.4,0,{"G":1,"H":1,"K":1,"S":2}],[146,147,1.371,0.6828,0.0,"k","K",0.6,0,{"K":3,"N":1,"W":1}],[147,148,1.371,0.6828,0.0,"y","Y",0.6,0,{"A":1,"D":1,"Y":3}],[148,149,2.0,0.4298,0.2,"+","G",0.2,0,{"G":1,"H":1,"K":1,"R":1}],[149,150,0.0,0.4,0.6,"+","E",0.4,0,{"E":2}],[150,151,0.0,0.2,0.8,"+","L",0.2,0,{"L":1}],[151,152,0.0,0.2,0.8,"+","G",0.2,0,{"G":1}],[152,153,0.0,0.2,0.8,"+","F",0.2,0,{"F":1}],[153,154,0.0,0.2,0.8,"+","Q",0.2,0,{"Q":1}],[154,155,0.0,0.2,0.8,"+","G",0.2,0,{"G":1}],[155,156,4.3219,0.0,1.0,"-","-",0.0,0,{}],[156,157,4.3219,0.0,1.0,"-","-",0.0,0,{}],[157,158,4.3219,0.0,1.0,"-","-",0.0,0,{}],[158,159,4.3219,0.0,1.0,"-","-",0.0,0,{}],[159,160,4.3219,0.0,1.0,"-","-",0.0,0,{}],[160,161,4.3219,0.0,1.0,"-","-",0.0,0,{}],[161,162,4.3219,0.0,1.0,"-","-",0.0,0,{}],[162,163,4.3219,0.0,1.0,"-","-",0.0,0,{}],[163,164,4.3219,0.0,1.0,"-","-",0.0,0,{}],[164,165,4.3219,0.0,1.0,"-","-",0.0,0,{}]],"identity_matrices":{"sequence_ids":["sp|P69905|HBA_HUMAN","sp|P68871|HBB_HUMAN","sp|P02144|MYG_HUMAN","sp|P02238|LGB1_SOYBN","sp|Q9NPG2|NGB_HUMAN"],"global":[[100.0,39.39,23.64,9.09,15.76],[39.39,100.0,22.42,12.12,13.33],[23.64,22.42,100.0,10.3,12.73],[9.09,12.12,10.3,100.0,7.27],[15.76,13.33,12.73,7.27,100.0]],"coverage":[[100.0,45.77,27.46,10.56,18.31],[45.77,100.0,25.17,13.89,14.97],[27.46,25.17,100.0,11.81,14.29],[10.56,13.89,11.81,100.0,8.33],[18.31,14.97,14.29,8.33,100.0]],"overlap":[[100.0,43.62,26.17,10.14,17.45],[43.62,100.0,24.83,13.51,14.77],[26.17,24.83,100.0,11.49,14.0],[10.14,13.51,11.49,100.0,8.11],[17.45,14.77,14.0,8.11,100.0]],"pairwise_details":[{"seq_a":"sp|P69905|HBA_HUMAN","seq_b":"sp|P68871|HBB_HUMAN","matches":65,"aligned_length":165,"min_unaligned_length":142,"overlap_length":149,"terminal_gaps":16,"internal_gaps":9,"global_identity":39.39,"coverage_identity":45.77,"overlap_identity":43.62},{"seq_a":"sp|P69905|HBA_HUMAN","seq_b":"sp|P02144|MYG_HUMAN","matches":39,"aligned_length":165,"min_unaligned_length":142,"overlap_length":149,"terminal_gaps":16,"internal_gaps":8,"global_identity":23.64,"coverage_identity":27.46,"overlap_identity":26.17},{"seq_a":"sp|P69905|HBA_HUMAN","seq_b":"sp|P02238|LGB1_SOYBN","matches":15,"aligned_length":165,"min_unaligned_length":142,"overlap_length":148,"terminal_gaps":17,"internal_gaps":7,"global_identity":9.09,"coverage_identity":10.56,"overlap_identity":10.14},{"seq_a":"sp|P69905|HBA_HUMAN","seq_b":"sp|Q9NPG2|NGB_HUMAN","matches":26,"aligned_length":165,"min_unaligned_length":142,"overlap_length":149,"terminal_gaps":16,"internal_gaps":10,"global_identity":15.76,"coverage_identity":18.31,"overlap_identity":17.45},{"seq_a":"sp|P68871|HBB_HUMAN","seq_b":"sp|P02144|MYG_HUMAN","matches":37,"aligned_length":165,"min_unaligned_length":147,"overlap_length":149,"terminal_gaps":16,"internal_gaps":3,"global_identity":22.42,"coverage_identity":25.17,"overlap_identity":24.83},{"seq_a":"sp|P68871|HBB_HUMAN","seq_b":"sp|P02238|LGB1_SOYBN","matches":20,"aligned_length":165,"min_unaligned_length":144,"overlap_length":148,"terminal_gaps":17,"internal_gaps":6,"global_identity":12.12,"coverage_identity":13.89,"overlap_identity":13.51},{"seq_a":"sp|P68871|HBB_HUMAN","seq_b":"sp|Q9NPG2|NGB_HUMAN","matches":22,"aligned_length":165,"min_unaligned_length":147,"overlap_length":149,"terminal_gaps":16,"internal_gaps":5,"global_identity":13.33,"coverage_identity":14.97,"overlap_identity":14.77},{"seq_a":"sp|P02144|MYG_HUMAN","seq_b":"sp|P02238|LGB1_SOYBN","matches":17,"aligned_length":165,"min_unaligned_length":144,"overlap_length":148,"terminal_gaps":17,"internal_gaps":5,"global_identity":10.3,"coverage_identity":11.81,"overlap_identity":11.49},{"seq_a":"sp|P02144|MYG_HUMAN","seq_b":"sp|Q9NPG2|NGB_HUMAN","matches":21,"aligned_length":165,"min_unaligned_length":147,"overlap_length":150,"terminal_gaps":15,"internal_gaps":4,"global_identity":12.73,"coverage_identity":14.29,"overlap_identity":14.0},{"seq_a":"sp|P02238|LGB1_SOYBN","seq_b":"sp|Q9NPG2|NGB_HUMAN","matches":12,"aligned_length":165,"min_unaligned_length":144,"overlap_length":148,"terminal_gaps":17,"internal_gaps":7,"global_identity":7.27,"coverage_identity":8.33,"overlap_identity":8.11}],"external_pim":[[100.0,43.66,26.06,18.75,16.33],[43.66,100.0,25.17,19.44,15.65],[26.06,25.17,100.0,17.36,16.33],[18.75,19.44,17.36,100.0,14.58],[16.33,15.65,16.33,14.58,100.0]]},"features":{"reference_id":"sp|P69905|HBA_HUMAN","resolved_reference_id":"sp|P69905|HBA_HUMAN","mapped_features":[{"name":"Distal Histidine (E7)","type":"active_site","description":"","unaligned_position":59,"alignment_column_index":65,"alignment_column_position":66,"reference_aa":"H","column_conservation":1.0,"column_entropy":0.0,"is_invariant":true,"conservation_state":"invariant","status":"mapped","residues_across_msa":{"sp|P69905|HBA_HUMAN":"H","sp|P68871|HBB_HUMAN":"H","sp|P02144|MYG_HUMAN":"H","sp|P02238|LGB1_SOYBN":"H","sp|Q9NPG2|NGB_HUMAN":"H"}},{"name":"Proximal Histidine (F8)","type":"binding_site","description":"","unaligned_position":88,"alignment_column_index":94,"alignment_column_position":95,"reference_aa":"H","column_conservation":1.0,"column_entropy":0.0,"is_invariant":true,"conservation_state":"invariant","status":"mapped","residues_across_msa":{"sp|P69905|HBA_HUMAN":"H","sp|P68871|HBB_HUMAN":"H","sp|P02144|MYG_HUMAN":"H","sp|P02238|LGB1_SOYBN":"H","sp|Q9NPG2|NGB_HUMAN":"H"}},{"name":"Heme Pocket Phe (CD1)","type":"binding_site","description":"","unaligned_position":44,"alignment_column_index":44,"alignment_column_position":45,"reference_aa":"F","column_conservation":1.0,"column_entropy":0.0,"is_invariant":true,"conservation_state":"invariant","status":"mapped","residues_across_msa":{"sp|P69905|HBA_HUMAN":"F","sp|P68871|HBB_HUMAN":"F","sp|P02144|MYG_HUMAN":"F","sp|P02238|LGB1_SOYBN":"F","sp|Q9NPG2|NGB_HUMAN":"F"}}]},"phylotree":{"newick":"(((sp|P69905|HBA_HUMAN:0.28140,sp|P68871|HBB_HUMAN:0.26860):0.11520,sp|P02144|MYG_HUMAN:0.36790):0.08410,(sp|P02238|LGB1_SOYBN:0.41250,sp|Q9NPG2|NGB_HUMAN:0.42810):0.06190);","layout":{"root":{"name":"root","length":0.0,"children":[{"name":"","length":0.0841,"children":[{"name":"","length":0.1152,"children":[{"name":"sp|P69905|HBA_HUMAN","length":0.2814,"children":[],"x_dist":0.4807,"y_pos":0.0,"is_leaf":true},{"name":"sp|P68871|HBB_HUMAN","length":0.2686,"children":[],"x_dist":0.4679,"y_pos":1.0,"is_leaf":true}],"x_dist":0.1993,"y_pos":0.5,"is_leaf":false},{"name":"sp|P02144|MYG_HUMAN","length":0.3679,"children":[],"x_dist":0.452,"y_pos":2.0,"is_leaf":true}],"x_dist":0.0841,"y_pos":1.25,"is_leaf":false},{"name":"","length":0.0619,"children":[{"name":"sp|P02238|LGB1_SOYBN","length":0.4125,"children":[],"x_dist":0.4744,"y_pos":3.0,"is_leaf":true},{"name":"sp|Q9NPG2|NGB_HUMAN","length":0.4281,"children":[],"x_dist":0.49,"y_pos":4.0,"is_leaf":true}],"x_dist":0.0619,"y_pos":3.5,"is_leaf":false}],"x_dist":0.0,"y_pos":2.375,"is_leaf":false},"leaves":["sp|P69905|HBA_HUMAN","sp|P68871|HBB_HUMAN","sp|P02144|MYG_HUMAN","sp|P02238|LGB1_SOYBN","sp|Q9NPG2|NGB_HUMAN"],"num_leaves":5,"max_distance":0.49}},"color_palettes":{"Semantic":{"A":"#0D9488","I":"#0D9488","L":"#0D9488","M":"#0D9488","F":"#0D9488","W":"#0D9488","V":"#0D9488","Y":"#0D9488","N":"#059669","Q":"#059669","S":"#059669","T":"#059669","K":"#4F46E5","R":"#4F46E5","H":"#4F46E5","D":"#E11D48","E":"#E11D48","C":"#D97706","G":"#D97706","P":"#D97706","-":"#787774",".":"#787774","X":"#787774"},"ClustalX":{"A":"#1F77B4","I":"#1F77B4","L":"#1F77B4","M":"#1F77B4","F":"#1F77B4","W":"#1F77B4","V":"#1F77B4","N":"#2CA02C","Q":"#2CA02C","S":"#2CA02C","T":"#2CA02C","G":"#2CA02C","D":"#E377C2","E":"#E377C2","K":"#D62728","R":"#D62728","C":"#FF7F0E","P":"#FF7F0E","H":"#17BECF","Y":"#17BECF","-":"#787774",".":"#787774","X":"#787774"},"Zappo":{"I":"#FFA07A","L":"#FFA07A","V":"#FFA07A","A":"#FFA07A","M":"#FFA07A","F":"#FFA07A","W":"#FFA07A","Y":"#FFA07A","K":"#4F46E5","R":"#4F46E5","H":"#4F46E5","D":"#E11D48","E":"#E11D48","S":"#059669","T":"#059669","N":"#059669","Q":"#059669","P":"#D97706","G":"#D97706","C":"#0D9488","-":"#787774",".":"#787774","X":"#787774"},"Taylor":{"A":"#CCFF00","R":"#0000FF","N":"#CC00FF","D":"#FF0000","C":"#FFFF00","Q":"#FF00CC","E":"#FF0066","G":"#FF9900","H":"#0066FF","I":"#66FF00","L":"#33FF00","K":"#6600FF","M":"#00FF00","F":"#00FF66","P":"#FFCC00","S":"#FF3300","T":"#FF6600","W":"#00CCFF","Y":"#00FFCC","V":"#99FF00","-":"#787774",".":"#787774","X":"#787774"},"Hydrophobicity":{"I":"#E11D48","V":"#D9465F","L":"#D97706","F":"#DF8B16","C":"#E59F26","M":"#059669","A":"#0D9488","G":"#149E92","T":"#2587A8","S":"#3375BE","W":"#3D67CD","Y":"#455ADA","P":"#4A50E1","H":"#4F46E5","E":"#4F46E5","Q":"#4F46E5","D":"#4F46E5","N":"#4F46E5","K":"#4338CA","R":"#3730A3","-":"#787774",".":"#787774","X":"#787774"},"Monochromatic":{"A":"#787774","C":"#787774","D":"#787774","E":"#787774","F":"#787774","G":"#787774","H":"#787774","I":"#787774","K":"#787774","L":"#787774","M":"#787774","N":"#787774","P":"#787774","Q":"#787774","R":"#787774","S":"#787774","T":"#787774","V":"#787774","W":"#787774","Y":"#787774","-":"#9A9895",".":"#9A9895","X":"#9A9895"}},"kyte_doolittle":{"I":4.5,"V":4.2,"L":3.8,"F":2.8,"C":2.5,"M":1.9,"A":1.8,"G":-0.4,"T":-0.7,"S":-0.8,"W":-0.9,"Y":-1.3,"P":-1.6,"H":-3.2,"E":-3.5,"Q":-3.5,"D":-3.5,"N":-3.5,"K":-3.9,"R":-4.5,"-":0.0},"citations":[{"label":"Clustal Omega","authors":"Sievers, F. et al.","title":"Fast, scalable generation of high-quality protein multiple sequence alignments using Clustal Omega.","journal":"Molecular Systems Biology 7, 539 (2011).","doi":"10.1038/msb.2011.75","url":"https://doi.org/10.1038/msb.2011.75"},{"label":"EBI Job Dispatcher 2024","authors":"Madeira, F. et al.","title":"The EMBL-EBI Job Dispatcher sequence analysis tools framework in 2024.","journal":"Nucleic Acids Research 52 (W1), W521-W525 (2024).","doi":"10.1093/nar/gkae241","url":"https://doi.org/10.1093/nar/gkae241"},{"label":"EBI Analysis Framework","authors":"Goujon, M. et al.","title":"A new bioinformatics analysis tools framework at EMBL-EBI.","journal":"Nucleic Acids Research 38 (suppl_2), W695-W699 (2010).","doi":"10.1093/nar/gkq313","url":"https://doi.org/10.1093/nar/gkq313"}],"disclaimer":"AS-IS Scientific Disclaimer: Multiple sequence alignments, conservation scores, and phylogenetic guide trees generated by this pipeline are heuristic computational predictions produced via EMBL-EBI Clustal Omega. They must not be treated as definitive structural, clinical, or evolutionary evidence without independent biochemical and experimental validation."}</script>
+  <script id="msa-data" type="application/json">{"title":"Globin Family MSA & Functional Site Dashboard","generated_at":"2026-11-03T14:40:42Z","system_theme":"dark","summary":{"num_sequences":5,"alignment_length":165,"invariant_columns":6,"conservation_index":3.64,"conservation_index_ratio":0.0364,"mean_conservation_score":0.5438,"mean_gap_rate":0.1103,"mean_global_identity":16.61,"mean_coverage_identity":19.06,"mean_overlap_identity":18.41,"consensus_sequence":"M++l+p.+.++V+++WgkV.a+++e+G.e+l.Rlf+.+P.t..+F..f+.l.+++++..s..+k.Hg+KV+.a+..++.+++.+.+++..L...H+.k.++....+.++...l+++l+.++p.+f...+.a+++k++a.v..+++.ky+++++++----------"},"node_states":[{"id":"sp|P69905|HBA_HUMAN","short_name":"HBA_HUMAN","index":0,"color":"#059669","category":"VALIDATED REF","severity":"validated","max_pairwise_identity":43.66,"mean_pairwise_identity":26.2,"total_sequences":5},{"id":"sp|P68871|HBB_HUMAN","short_name":"HBB_HUMAN","index":1,"color":"#0D9488","category":"PRIMARY HOMOLOG","severity":"nominal","max_pairwise_identity":43.66,"mean_pairwise_identity":25.98,"total_sequences":5},{"id":"sp|P02144|MYG_HUMAN","short_name":"MYG_HUMAN","index":2,"color":"#4F46E5","category":"PARALOG GROUP","severity":"comparison","max_pairwise_identity":26.06,"mean_pairwise_identity":21.23,"total_sequences":5},{"id":"sp|P02238|LGB1_SOYBN","short_name":"LGB1_SOYBN","index":3,"color":"#D97706","category":"INTERMEDIATE","severity":"warning","max_pairwise_identity":19.44,"mean_pairwise_identity":17.53,"total_sequences":5},{"id":"sp|Q9NPG2|NGB_HUMAN","short_name":"NGB_HUMAN","index":4,"color":"#E11D48","category":"DISTANT OUTLIER","severity":"critical","max_pairwise_identity":16.33,"mean_pairwise_identity":15.72,"total_sequences":5}],"nodes_3d":[{"index":0,"id":"sp|P69905|HBA_HUMAN","label":"HBA_HUMAN","length":142,"x":100.413,"y":-1.049,"z":18.89,"color":"#059669","category":"VALIDATED REF"},{"index":1,"id":"sp|P68871|HBB_HUMAN","label":"HBB_HUMAN","length":147,"x":14.703,"y":-73.32,"z":69.389,"color":"#0D9488","category":"PRIMARY HOMOLOG"},{"index":2,"id":"sp|P02144|MYG_HUMAN","label":"MYG_HUMAN","length":154,"x":-55.543,"y":68.381,"z":67.699,"color":"#4F46E5","category":"PARALOG GROUP"},{"index":3,"id":"sp|P02238|LGB1_SOYBN","label":"LGB1_SOYBN","length":144,"x":-77.665,"y":-69.26,"z":-66.693,"color":"#D97706","category":"INTERMEDIATE"},{"index":4,"id":"sp|Q9NPG2|NGB_HUMAN","label":"NGB_HUMAN","length":147,"x":18.085,"y":75.7,"z":-89.29,"color":"#E11D48","category":"DISTANT OUTLIER"}],"validation_records":[{"check":"ALIGNMENT_PARITY","detail":"5 sequences uniform at L=165 cols","status":"VALIDATED","severity":"validated"},{"check":"INVARIANT_SITES","detail":"6 strictly conserved columns (3.64%)","status":"PASS","severity":"validated"},{"check":"FEATURE_PROJECTION","detail":"Coordinate mapping (sp|P69905|HBA_HUMAN)","status":"3 / 3 MAPPED","severity":"validated"},{"check":"SOURCE_PROVENANCE","detail":"Artifact sample_alignment_result.fa | EMBL-EBI Clustal Omega (1.0 QPS polite-http)","status":"NOMINAL","severity":"nominal"},{"check":"HOST_THEME_FALLBACK","detail":"OS preference resolved to 'dark' + live matchMedia listener","status":"DARK","severity":"nominal"}],"input_profiles":[{"id":"sp|P69905|HBA_HUMAN","short_name":"HBA_HUMAN","description":"sp|P69905|HBA_HUMAN Hemoglobin subunit alpha OS=Homo sapiens OX=9606 GN=HBA1 PE=1 SV=2","unaligned_length":142,"aligned_length":165,"inserted_gaps":23,"gravy_hydropathy":0.048,"category":"VALIDATED REF","severity":"validated","node_color":"#059669","max_pairwise_identity":43.66,"composition_pct":{"hydrophobic":46.5,"polar":17.6,"acidic":8.5,"basic":16.9,"special":10.6}},{"id":"sp|P68871|HBB_HUMAN","short_name":"HBB_HUMAN","description":"sp|P68871|HBB_HUMAN Hemoglobin subunit beta OS=Homo sapiens OX=9606 GN=HBB PE=1 SV=2","unaligned_length":147,"aligned_length":165,"inserted_gaps":18,"gravy_hydropathy":0.014,"category":"PRIMARY HOMOLOG","severity":"nominal","node_color":"#0D9488","max_pairwise_identity":43.66,"composition_pct":{"hydrophobic":44.9,"polar":14.3,"acidic":10.2,"basic":15.6,"special":15.0}},{"id":"sp|P02144|MYG_HUMAN","short_name":"MYG_HUMAN","description":"sp|P02144|MYG_HUMAN Myoglobin OS=Homo sapiens OX=9606 GN=MB PE=1 SV=2","unaligned_length":154,"aligned_length":165,"inserted_gaps":11,"gravy_hydropathy":-0.476,"category":"PARALOG GROUP","severity":"comparison","node_color":"#4F46E5","max_pairwise_identity":26.06,"composition_pct":{"hydrophobic":38.3,"polar":13.6,"acidic":14.3,"basic":20.1,"special":13.6}},{"id":"sp|P02238|LGB1_SOYBN","short_name":"LGB1_SOYBN","description":"sp|P02238|LGB1_SOYBN Leghemoglobin-A OS=Glycine max OX=3847 GN=LBA PE=1 SV=2","unaligned_length":144,"aligned_length":165,"inserted_gaps":21,"gravy_hydropathy":0.024,"category":"INTERMEDIATE","severity":"warning","node_color":"#D97706","max_pairwise_identity":19.44,"composition_pct":{"hydrophobic":49.3,"polar":17.4,"acidic":11.8,"basic":13.2,"special":8.3}},{"id":"sp|Q9NPG2|NGB_HUMAN","short_name":"NGB_HUMAN","description":"sp|Q9NPG2|NGB_HUMAN Neuroglobin OS=Homo sapiens OX=9606 GN=NGB PE=1 SV=1","unaligned_length":147,"aligned_length":165,"inserted_gaps":18,"gravy_hydropathy":-0.076,"category":"DISTANT OUTLIER","severity":"critical","node_color":"#E11D48","max_pairwise_identity":16.33,"composition_pct":{"hydrophobic":43.5,"polar":18.4,"acidic":12.2,"basic":12.2,"special":13.6}}],"sequences":[{"id":"sp|P69905|HBA_HUMAN","description":"sp|P69905|HBA_HUMAN Hemoglobin subunit alpha OS=Homo sapiens OX=9606 GN=HBA1 PE=1 SV=2","aligned_sequence":"MV-LSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHF-DLS-----HGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR----------------","unaligned_length":142,"aligned_length":165,"gap_count":23},{"id":"sp|P68871|HBB_HUMAN","description":"sp|P68871|HBB_HUMAN Hemoglobin subunit beta OS=Homo sapiens OX=9606 GN=HBB PE=1 SV=2","aligned_sequence":"MVHLTPEEKSAVTALWGKV--NVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFSDGLAHLDNLKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH----------------","unaligned_length":147,"aligned_length":165,"gap_count":18},{"id":"sp|P02144|MYG_HUMAN","description":"sp|P02144|MYG_HUMAN Myoglobin OS=Homo sapiens OX=9606 GN=MB PE=1 SV=2","aligned_sequence":"M-GLSDGEWQLVLNVWGKVEADIPGHGQEVLIRLFKGHPETLEKFDKFKHLKSEDEMKASEDLKKHGATVLTALGGILKKKGHHEAEIKPLAQSHATKHKIPVKYLEFISECIIQVLQSKHPGDFGADAQGAMNKALELFRKDMASNYKELGFQG----------","unaligned_length":154,"aligned_length":165,"gap_count":11},{"id":"sp|P02238|LGB1_SOYBN","description":"sp|P02238|LGB1_SOYBN Leghemoglobin-A OS=Glycine max OX=3847 GN=LBA PE=1 SV=2","aligned_sequence":"MGAFTEKQEALVSSSWEAFKANIPQYSVVFYTSILEKAPAAKDLFSFL-ANGVD---PTNPKLTGHAEKLFALVRDSAGQLKASGTVVADAALGHVHAQKAVTDPQFVVVKEALLKTIKAAVGDKWSDELSRAWEVAYDELAAAIKKA-----------------","unaligned_length":144,"aligned_length":165,"gap_count":21},{"id":"sp|Q9NPG2|NGB_HUMAN","description":"sp|Q9NPG2|NGB_HUMAN Neuroglobin OS=Homo sapiens OX=9606 GN=NGB PE=1 SV=1","aligned_sequence":"MERPEPELIRQS---WRAVSRSPLEHGTVLFARLFALEPDLLPLFQYNCRQFSSPEDCLSSPEFLHIRKVMLVIDAAVTNVEDLSSLEEYLGRKHRAVGVKLSSFSTVGESLLYMLEKCLGPAFTPATRAAWSQLYGAVVQAMSRGWDGE---------------","unaligned_length":147,"aligned_length":165,"gap_count":18}],"columns":[[0,1,0.0,1.0,0.0,"M","M",1.0,1,{"M":5}],[1,2,1.5,0.5223,0.2,"+","V",0.4,0,{"E":1,"G":1,"V":2}],[2,3,2.0,0.4298,0.2,"+","A",0.2,0,{"A":1,"G":1,"H":1,"R":1}],[3,4,1.371,0.6828,0.0,"l","L",0.6,0,{"F":1,"L":3,"P":1}],[4,5,1.5219,0.6479,0.0,"+","S",0.4,0,{"E":1,"S":2,"T":2}],[5,6,1.371,0.6828,0.0,"p","P",0.6,0,{"D":1,"E":1,"P":3}],[6,7,1.9219,0.5553,0.0,".","E",0.4,0,{"A":1,"E":2,"G":1,"K":1}],[7,8,1.9219,0.5553,0.0,"+","E",0.4,0,{"D":1,"E":2,"L":1,"Q":1}],[8,9,1.9219,0.5553,0.0,".","K",0.4,0,{"E":1,"I":1,"K":2,"W":1}],[9,10,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"Q":1,"R":1,"S":1,"T":1}],[10,11,1.9219,0.5553,0.0,"+","L",0.4,0,{"A":1,"L":2,"N":1,"Q":1}],[11,12,0.7219,0.833,0.0,"V","V",0.8,0,{"S":1,"V":4}],[12,13,2.0,0.4298,0.2,"+","K",0.2,0,{"K":1,"L":1,"S":1,"T":1}],[13,14,1.5,0.5223,0.2,"+","A",0.4,0,{"A":2,"N":1,"S":1}],[14,15,2.0,0.4298,0.2,"+","A",0.2,0,{"A":1,"L":1,"S":1,"V":1}],[15,16,0.0,1.0,0.0,"W","W",1.0,1,{"W":5}],[16,17,1.371,0.6828,0.0,"g","G",0.6,0,{"E":1,"G":3,"R":1}],[17,18,0.971,0.7753,0.0,"k","K",0.6,0,{"A":2,"K":3}],[18,19,0.7219,0.833,0.0,"V","V",0.8,0,{"F":1,"V":4}],[19,20,2.0,0.4298,0.2,".","E",0.2,0,{"E":1,"G":1,"K":1,"S":1}],[20,21,0.8113,0.6498,0.2,"a","A",0.6,0,{"A":3,"R":1}],[21,22,1.9219,0.5553,0.0,"+","N",0.4,0,{"D":1,"H":1,"N":2,"S":1}],[22,23,1.9219,0.5553,0.0,"+","I",0.4,0,{"A":1,"I":2,"P":1,"V":1}],[23,24,1.9219,0.5553,0.0,"+","P",0.4,0,{"D":1,"G":1,"L":1,"P":2}],[24,25,1.371,0.6828,0.0,"e","E",0.6,0,{"E":3,"G":1,"Q":1}],[25,26,1.5219,0.6479,0.0,"+","H",0.4,0,{"H":2,"V":1,"Y":2}],[26,27,0.7219,0.833,0.0,"G","G",0.8,0,{"G":4,"S":1}],[27,28,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"G":1,"Q":1,"T":1,"V":1}],[28,29,0.971,0.7753,0.0,"e","E",0.6,0,{"E":3,"V":2}],[29,30,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"F":1,"L":1,"V":1}],[30,31,1.371,0.6828,0.0,"l","L",0.6,0,{"F":1,"L":3,"Y":1}],[31,32,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"E":1,"G":1,"I":1,"T":1}],[32,33,0.7219,0.833,0.0,"R","R",0.8,0,{"R":4,"S":1}],[33,34,1.371,0.6828,0.0,"l","L",0.6,0,{"I":1,"L":3,"M":1}],[34,35,0.971,0.7753,0.0,"f","F",0.6,0,{"F":3,"L":2}],[35,36,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"E":1,"K":1,"L":1,"V":1}],[36,37,2.3219,0.4628,0.0,".","G",0.2,0,{"G":1,"K":1,"L":1,"S":1,"V":1}],[37,38,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"E":1,"F":1,"H":1,"Y":1}],[38,39,0.0,1.0,0.0,"P","P",1.0,1,{"P":5}],[39,40,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"D":1,"E":1,"T":1,"W":1}],[40,41,1.371,0.6828,0.0,"t","T",0.6,0,{"A":1,"L":1,"T":3}],[41,42,1.5219,0.6479,0.0,".","K",0.4,0,{"K":2,"L":2,"Q":1}],[42,43,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"E":1,"P":1,"R":1,"T":1}],[43,44,1.9219,0.5553,0.0,"+","L",0.4,0,{"F":1,"K":1,"L":2,"Y":1}],[44,45,0.0,1.0,0.0,"F","F",1.0,1,{"F":5}],[45,46,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"E":1,"P":1,"Q":1,"S":1}],[46,47,2.3219,0.4628,0.0,".","F",0.2,0,{"F":1,"H":1,"K":1,"S":1,"Y":1}],[47,48,1.371,0.6828,0.0,"f","F",0.6,0,{"F":3,"L":1,"N":1}],[48,49,1.585,0.38,0.4,"+","C",0.2,0,{"C":1,"G":1,"K":1}],[49,50,1.9219,0.5553,0.0,".","D",0.4,0,{"A":1,"D":2,"H":1,"R":1}],[50,51,1.371,0.6828,0.0,"l","L",0.6,0,{"L":3,"N":1,"Q":1}],[51,52,1.9219,0.5553,0.0,".","S",0.4,0,{"F":1,"G":1,"K":1,"S":2}],[52,53,1.5,0.5223,0.2,"+","S",0.4,0,{"S":2,"T":1,"V":1}],[53,54,2.0,0.4298,0.2,"+","D",0.2,0,{"D":1,"E":1,"P":1,"S":1}],[54,55,0.9183,0.4725,0.4,"+","D",0.4,0,{"D":2,"P":1}],[55,56,0.9183,0.4725,0.4,"+","E",0.4,0,{"A":1,"E":2}],[56,57,1.585,0.38,0.4,"+","D",0.2,0,{"D":1,"M":1,"V":1}],[57,58,2.3219,0.4628,0.0,".","C",0.2,0,{"C":1,"H":1,"K":1,"M":1,"P":1}],[58,59,1.9219,0.5553,0.0,".","G",0.4,0,{"A":1,"G":2,"L":1,"T":1}],[59,60,0.971,0.7753,0.0,"s","S",0.6,0,{"N":2,"S":3}],[60,61,1.9219,0.5553,0.0,".","P",0.4,0,{"A":1,"E":1,"P":2,"S":1}],[61,62,1.9219,0.5553,0.0,".","K",0.4,0,{"D":1,"K":2,"P":1,"Q":1}],[62,63,1.5219,0.6479,0.0,"+","L",0.4,0,{"E":1,"L":2,"V":2}],[63,64,1.371,0.6828,0.0,"k","K",0.6,0,{"F":1,"K":3,"T":1}],[64,65,1.9219,0.5553,0.0,".","G",0.4,0,{"A":1,"G":2,"K":1,"L":1}],[65,66,0.0,1.0,0.0,"H","H",1.0,1,{"H":5}],[66,67,1.371,0.6828,0.0,"g","G",0.6,0,{"A":1,"G":3,"I":1}],[67,68,1.9219,0.5553,0.0,"+","K",0.4,0,{"A":1,"E":1,"K":2,"R":1}],[68,69,0.7219,0.833,0.0,"K","K",0.8,0,{"K":4,"T":1}],[69,70,0.7219,0.833,0.0,"V","V",0.8,0,{"L":1,"V":4}],[70,71,1.9219,0.5553,0.0,"+","L",0.4,0,{"A":1,"F":1,"L":2,"M":1}],[71,72,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"D":1,"G":1,"L":1,"T":1}],[72,73,1.371,0.6828,0.0,"a","A",0.6,0,{"A":3,"L":1,"V":1}],[73,74,1.9219,0.5553,0.0,"+","L",0.4,0,{"F":1,"I":1,"L":2,"V":1}],[74,75,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"G":1,"R":1,"S":1,"T":1}],[75,76,1.9219,0.5553,0.0,".","D",0.4,0,{"A":1,"D":2,"G":1,"N":1}],[76,77,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"G":1,"I":1,"S":1}],[77,78,1.5219,0.6479,0.0,"+","L",0.4,0,{"A":1,"L":2,"V":2}],[78,79,1.9219,0.5553,0.0,".","A",0.4,0,{"A":2,"G":1,"K":1,"T":1}],[79,80,1.9219,0.5553,0.0,"+","H",0.4,0,{"H":2,"K":1,"N":1,"Q":1}],[80,81,1.5219,0.6479,0.0,"+","L",0.4,0,{"K":1,"L":2,"V":2}],[81,82,1.9219,0.5553,0.0,"+","D",0.4,0,{"D":2,"E":1,"G":1,"K":1}],[82,83,1.9219,0.5553,0.0,".","D",0.4,0,{"A":1,"D":2,"H":1,"N":1}],[83,84,1.9219,0.5553,0.0,"+","L",0.4,0,{"H":1,"L":2,"M":1,"S":1}],[84,85,2.3219,0.4628,0.0,".","E",0.2,0,{"E":1,"G":1,"K":1,"P":1,"S":1}],[85,86,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"G":1,"N":1,"S":1,"T":1}],[86,87,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"E":1,"L":1,"T":1,"V":1}],[87,88,2.3219,0.4628,0.0,"+","E",0.2,0,{"E":1,"F":1,"I":1,"L":1,"V":1}],[88,89,1.9219,0.5553,0.0,".","A",0.4,0,{"A":2,"E":1,"K":1,"S":1}],[89,90,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"D":1,"P":1,"T":1,"Y":1}],[90,91,0.7219,0.833,0.0,"L","L",0.8,0,{"A":1,"L":4}],[91,92,1.5219,0.6479,0.0,".","A",0.4,0,{"A":2,"G":1,"S":2}],[92,93,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"E":1,"L":1,"Q":1,"R":1}],[93,94,1.9219,0.5553,0.0,".","L",0.4,0,{"G":1,"K":1,"L":2,"S":1}],[94,95,0.0,1.0,0.0,"H","H",1.0,1,{"H":5}],[95,96,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"C":1,"R":1,"V":1}],[96,97,1.9219,0.5553,0.0,".","H",0.4,0,{"A":1,"D":1,"H":2,"T":1}],[97,98,1.371,0.6828,0.0,"k","K",0.6,0,{"A":1,"K":3,"V":1}],[98,99,1.9219,0.5553,0.0,".","L",0.4,0,{"G":1,"H":1,"L":2,"Q":1}],[99,100,1.9219,0.5553,0.0,"+","K",0.4,0,{"H":1,"K":2,"R":1,"V":1}],[100,101,1.9219,0.5553,0.0,"+","V",0.4,0,{"A":1,"I":1,"K":1,"V":2}],[101,102,1.9219,0.5553,0.0,".","D",0.4,0,{"D":2,"L":1,"P":1,"V":1}],[102,103,1.9219,0.5553,0.0,".","P",0.4,0,{"P":2,"S":1,"T":1,"V":1}],[103,104,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"E":1,"K":1,"S":1,"V":1}],[104,105,1.9219,0.5553,0.0,".","N",0.4,0,{"F":1,"N":2,"P":1,"Y":1}],[105,106,1.9219,0.5553,0.0,"+","F",0.4,0,{"F":2,"L":1,"Q":1,"S":1}],[106,107,2.3219,0.4628,0.0,".","E",0.2,0,{"E":1,"F":1,"K":1,"R":1,"T":1}],[107,108,1.5219,0.6479,0.0,"+","L",0.4,0,{"F":1,"L":2,"V":2}],[108,109,1.9219,0.5553,0.0,"+","L",0.4,0,{"G":1,"I":1,"L":2,"V":1}],[109,110,1.9219,0.5553,0.0,".","S",0.4,0,{"E":1,"G":1,"S":2,"V":1}],[110,111,2.3219,0.4628,0.0,".","E",0.2,0,{"E":1,"H":1,"K":1,"N":1,"S":1}],[111,112,1.9219,0.5553,0.0,".","C",0.4,0,{"C":2,"E":1,"L":1,"V":1}],[112,113,1.371,0.6828,0.0,"l","L",0.6,0,{"A":1,"I":1,"L":3}],[113,114,1.9219,0.5553,0.0,"+","L",0.4,0,{"I":1,"L":2,"V":1,"Y":1}],[114,115,2.3219,0.4628,0.0,"+","C",0.2,0,{"C":1,"L":1,"M":1,"Q":1,"V":1}],[115,116,1.9219,0.5553,0.0,"+","V",0.4,0,{"K":1,"L":1,"T":1,"V":2}],[116,117,1.371,0.6828,0.0,"l","L",0.6,0,{"E":1,"L":3,"T":1}],[117,118,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"I":1,"K":1,"Q":1}],[118,119,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"C":1,"H":1,"K":1,"S":1}],[119,120,1.9219,0.5553,0.0,"+","H",0.4,0,{"A":1,"H":2,"K":1,"L":1}],[120,121,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"F":1,"G":1,"H":1,"L":1}],[121,122,1.371,0.6828,0.0,"p","P",0.6,0,{"G":1,"P":3,"V":1}],[122,123,1.5219,0.6479,0.0,".","A",0.4,0,{"A":2,"G":2,"K":1}],[123,124,1.5219,0.6479,0.0,"+","D",0.4,0,{"D":2,"E":2,"F":1}],[124,125,1.371,0.6828,0.0,"f","F",0.6,0,{"F":3,"K":1,"T":1}],[125,126,1.9219,0.5553,0.0,".","T",0.4,0,{"G":1,"P":1,"T":2,"W":1}],[126,127,1.5219,0.6479,0.0,".","A",0.4,0,{"A":2,"P":2,"S":1}],[127,128,1.9219,0.5553,0.0,".","D",0.4,0,{"A":1,"D":2,"P":1,"T":1}],[128,129,1.9219,0.5553,0.0,"+","V",0.4,0,{"A":1,"E":1,"R":1,"V":2}],[129,130,1.9219,0.5553,0.0,".","Q",0.4,0,{"A":1,"H":1,"L":1,"Q":2}],[130,131,1.371,0.6828,0.0,"a","A",0.6,0,{"A":3,"G":1,"S":1}],[131,132,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"R":1,"S":1,"W":1}],[132,133,2.3219,0.4628,0.0,"+","A",0.2,0,{"A":1,"L":1,"M":1,"S":1,"Y":1}],[133,134,1.9219,0.5553,0.0,"+","Q",0.4,0,{"D":1,"N":1,"Q":2,"W":1}],[134,135,1.371,0.6828,0.0,"k","K",0.6,0,{"E":1,"K":3,"L":1}],[135,136,1.9219,0.5553,0.0,"+","V",0.4,0,{"A":1,"F":1,"V":2,"Y":1}],[136,137,1.9219,0.5553,0.0,"+","L",0.4,0,{"A":1,"G":1,"L":2,"V":1}],[137,138,1.371,0.6828,0.0,"a","A",0.6,0,{"A":3,"E":1,"Y":1}],[138,139,2.3219,0.4628,0.0,".","D",0.2,0,{"D":1,"G":1,"L":1,"S":1,"V":1}],[139,140,1.371,0.6828,0.0,"v","V",0.6,0,{"E":1,"F":1,"V":3}],[140,141,2.3219,0.4628,0.0,".","A",0.2,0,{"A":1,"L":1,"Q":1,"R":1,"S":1}],[141,142,1.9219,0.5553,0.0,".","A",0.4,0,{"A":2,"K":1,"N":1,"T":1}],[142,143,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"D":1,"M":1,"V":1}],[143,144,1.9219,0.5553,0.0,"+","L",0.4,0,{"A":1,"L":2,"M":1,"S":1}],[144,145,1.9219,0.5553,0.0,"+","A",0.4,0,{"A":2,"I":1,"R":1,"T":1}],[145,146,1.9219,0.5553,0.0,".","S",0.4,0,{"G":1,"H":1,"K":1,"S":2}],[146,147,1.371,0.6828,0.0,"k","K",0.6,0,{"K":3,"N":1,"W":1}],[147,148,1.371,0.6828,0.0,"y","Y",0.6,0,{"A":1,"D":1,"Y":3}],[148,149,2.0,0.4298,0.2,"+","G",0.2,0,{"G":1,"H":1,"K":1,"R":1}],[149,150,0.0,0.4,0.6,"+","E",0.4,0,{"E":2}],[150,151,0.0,0.2,0.8,"+","L",0.2,0,{"L":1}],[151,152,0.0,0.2,0.8,"+","G",0.2,0,{"G":1}],[152,153,0.0,0.2,0.8,"+","F",0.2,0,{"F":1}],[153,154,0.0,0.2,0.8,"+","Q",0.2,0,{"Q":1}],[154,155,0.0,0.2,0.8,"+","G",0.2,0,{"G":1}],[155,156,4.3219,0.0,1.0,"-","-",0.0,0,{}],[156,157,4.3219,0.0,1.0,"-","-",0.0,0,{}],[157,158,4.3219,0.0,1.0,"-","-",0.0,0,{}],[158,159,4.3219,0.0,1.0,"-","-",0.0,0,{}],[159,160,4.3219,0.0,1.0,"-","-",0.0,0,{}],[160,161,4.3219,0.0,1.0,"-","-",0.0,0,{}],[161,162,4.3219,0.0,1.0,"-","-",0.0,0,{}],[162,163,4.3219,0.0,1.0,"-","-",0.0,0,{}],[163,164,4.3219,0.0,1.0,"-","-",0.0,0,{}],[164,165,4.3219,0.0,1.0,"-","-",0.0,0,{}]],"identity_matrices":{"sequence_ids":["sp|P69905|HBA_HUMAN","sp|P68871|HBB_HUMAN","sp|P02144|MYG_HUMAN","sp|P02238|LGB1_SOYBN","sp|Q9NPG2|NGB_HUMAN"],"global":[[100.0,39.39,23.64,9.09,15.76],[39.39,100.0,22.42,12.12,13.33],[23.64,22.42,100.0,10.3,12.73],[9.09,12.12,10.3,100.0,7.27],[15.76,13.33,12.73,7.27,100.0]],"coverage":[[100.0,45.77,27.46,10.56,18.31],[45.77,100.0,25.17,13.89,14.97],[27.46,25.17,100.0,11.81,14.29],[10.56,13.89,11.81,100.0,8.33],[18.31,14.97,14.29,8.33,100.0]],"overlap":[[100.0,43.62,26.17,10.14,17.45],[43.62,100.0,24.83,13.51,14.77],[26.17,24.83,100.0,11.49,14.0],[10.14,13.51,11.49,100.0,8.11],[17.45,14.77,14.0,8.11,100.0]],"pairwise_details":[{"seq_a":"sp|P69905|HBA_HUMAN","seq_b":"sp|P68871|HBB_HUMAN","matches":65,"aligned_length":165,"min_unaligned_length":142,"overlap_length":149,"terminal_gaps":16,"internal_gaps":9,"global_identity":39.39,"coverage_identity":45.77,"overlap_identity":43.62},{"seq_a":"sp|P69905|HBA_HUMAN","seq_b":"sp|P02144|MYG_HUMAN","matches":39,"aligned_length":165,"min_unaligned_length":142,"overlap_length":149,"terminal_gaps":16,"internal_gaps":8,"global_identity":23.64,"coverage_identity":27.46,"overlap_identity":26.17},{"seq_a":"sp|P69905|HBA_HUMAN","seq_b":"sp|P02238|LGB1_SOYBN","matches":15,"aligned_length":165,"min_unaligned_length":142,"overlap_length":148,"terminal_gaps":17,"internal_gaps":7,"global_identity":9.09,"coverage_identity":10.56,"overlap_identity":10.14},{"seq_a":"sp|P69905|HBA_HUMAN","seq_b":"sp|Q9NPG2|NGB_HUMAN","matches":26,"aligned_length":165,"min_unaligned_length":142,"overlap_length":149,"terminal_gaps":16,"internal_gaps":10,"global_identity":15.76,"coverage_identity":18.31,"overlap_identity":17.45},{"seq_a":"sp|P68871|HBB_HUMAN","seq_b":"sp|P02144|MYG_HUMAN","matches":37,"aligned_length":165,"min_unaligned_length":147,"overlap_length":149,"terminal_gaps":16,"internal_gaps":3,"global_identity":22.42,"coverage_identity":25.17,"overlap_identity":24.83},{"seq_a":"sp|P68871|HBB_HUMAN","seq_b":"sp|P02238|LGB1_SOYBN","matches":20,"aligned_length":165,"min_unaligned_length":144,"overlap_length":148,"terminal_gaps":17,"internal_gaps":6,"global_identity":12.12,"coverage_identity":13.89,"overlap_identity":13.51},{"seq_a":"sp|P68871|HBB_HUMAN","seq_b":"sp|Q9NPG2|NGB_HUMAN","matches":22,"aligned_length":165,"min_unaligned_length":147,"overlap_length":149,"terminal_gaps":16,"internal_gaps":5,"global_identity":13.33,"coverage_identity":14.97,"overlap_identity":14.77},{"seq_a":"sp|P02144|MYG_HUMAN","seq_b":"sp|P02238|LGB1_SOYBN","matches":17,"aligned_length":165,"min_unaligned_length":144,"overlap_length":148,"terminal_gaps":17,"internal_gaps":5,"global_identity":10.3,"coverage_identity":11.81,"overlap_identity":11.49},{"seq_a":"sp|P02144|MYG_HUMAN","seq_b":"sp|Q9NPG2|NGB_HUMAN","matches":21,"aligned_length":165,"min_unaligned_length":147,"overlap_length":150,"terminal_gaps":15,"internal_gaps":4,"global_identity":12.73,"coverage_identity":14.29,"overlap_identity":14.0},{"seq_a":"sp|P02238|LGB1_SOYBN","seq_b":"sp|Q9NPG2|NGB_HUMAN","matches":12,"aligned_length":165,"min_unaligned_length":144,"overlap_length":148,"terminal_gaps":17,"internal_gaps":7,"global_identity":7.27,"coverage_identity":8.33,"overlap_identity":8.11}],"external_pim":[[100.0,43.66,26.06,18.75,16.33],[43.66,100.0,25.17,19.44,15.65],[26.06,25.17,100.0,17.36,16.33],[18.75,19.44,17.36,100.0,14.58],[16.33,15.65,16.33,14.58,100.0]]},"features":{"reference_id":"sp|P69905|HBA_HUMAN","resolved_reference_id":"sp|P69905|HBA_HUMAN","mapped_features":[{"name":"Distal Histidine (E7)","type":"active_site","description":"","unaligned_position":59,"alignment_column_index":65,"alignment_column_position":66,"reference_aa":"H","column_conservation":1.0,"column_entropy":0.0,"is_invariant":true,"conservation_state":"invariant","status":"mapped","residues_across_msa":{"sp|P69905|HBA_HUMAN":"H","sp|P68871|HBB_HUMAN":"H","sp|P02144|MYG_HUMAN":"H","sp|P02238|LGB1_SOYBN":"H","sp|Q9NPG2|NGB_HUMAN":"H"}},{"name":"Proximal Histidine (F8)","type":"binding_site","description":"","unaligned_position":88,"alignment_column_index":94,"alignment_column_position":95,"reference_aa":"H","column_conservation":1.0,"column_entropy":0.0,"is_invariant":true,"conservation_state":"invariant","status":"mapped","residues_across_msa":{"sp|P69905|HBA_HUMAN":"H","sp|P68871|HBB_HUMAN":"H","sp|P02144|MYG_HUMAN":"H","sp|P02238|LGB1_SOYBN":"H","sp|Q9NPG2|NGB_HUMAN":"H"}},{"name":"Heme Pocket Phe (CD1)","type":"binding_site","description":"","unaligned_position":44,"alignment_column_index":44,"alignment_column_position":45,"reference_aa":"F","column_conservation":1.0,"column_entropy":0.0,"is_invariant":true,"conservation_state":"invariant","status":"mapped","residues_across_msa":{"sp|P69905|HBA_HUMAN":"F","sp|P68871|HBB_HUMAN":"F","sp|P02144|MYG_HUMAN":"F","sp|P02238|LGB1_SOYBN":"F","sp|Q9NPG2|NGB_HUMAN":"F"}}]},"phylotree":{"newick":"(((sp|P69905|HBA_HUMAN:0.28140,sp|P68871|HBB_HUMAN:0.26860):0.11520,sp|P02144|MYG_HUMAN:0.36790):0.08410,(sp|P02238|LGB1_SOYBN:0.41250,sp|Q9NPG2|NGB_HUMAN:0.42810):0.06190);","layout":{"root":{"name":"root","length":0.0,"children":[{"name":"","length":0.0841,"children":[{"name":"","length":0.1152,"children":[{"name":"sp|P69905|HBA_HUMAN","length":0.2814,"children":[],"x_dist":0.4807,"y_pos":0.0,"is_leaf":true},{"name":"sp|P68871|HBB_HUMAN","length":0.2686,"children":[],"x_dist":0.4679,"y_pos":1.0,"is_leaf":true}],"x_dist":0.1993,"y_pos":0.5,"is_leaf":false},{"name":"sp|P02144|MYG_HUMAN","length":0.3679,"children":[],"x_dist":0.452,"y_pos":2.0,"is_leaf":true}],"x_dist":0.0841,"y_pos":1.25,"is_leaf":false},{"name":"","length":0.0619,"children":[{"name":"sp|P02238|LGB1_SOYBN","length":0.4125,"children":[],"x_dist":0.4744,"y_pos":3.0,"is_leaf":true},{"name":"sp|Q9NPG2|NGB_HUMAN","length":0.4281,"children":[],"x_dist":0.49,"y_pos":4.0,"is_leaf":true}],"x_dist":0.0619,"y_pos":3.5,"is_leaf":false}],"x_dist":0.0,"y_pos":2.375,"is_leaf":false},"leaves":["sp|P69905|HBA_HUMAN","sp|P68871|HBB_HUMAN","sp|P02144|MYG_HUMAN","sp|P02238|LGB1_SOYBN","sp|Q9NPG2|NGB_HUMAN"],"num_leaves":5,"max_distance":0.49}},"color_palettes":{"Semantic":{"A":"#0D9488","I":"#0D9488","L":"#0D9488","M":"#0D9488","F":"#0D9488","W":"#0D9488","V":"#0D9488","Y":"#0D9488","N":"#059669","Q":"#059669","S":"#059669","T":"#059669","K":"#4F46E5","R":"#4F46E5","H":"#4F46E5","D":"#E11D48","E":"#E11D48","C":"#D97706","G":"#D97706","P":"#D97706","-":"#787774",".":"#787774","X":"#787774"},"ClustalX":{"A":"#1F77B4","I":"#1F77B4","L":"#1F77B4","M":"#1F77B4","F":"#1F77B4","W":"#1F77B4","V":"#1F77B4","N":"#2CA02C","Q":"#2CA02C","S":"#2CA02C","T":"#2CA02C","G":"#2CA02C","D":"#E377C2","E":"#E377C2","K":"#D62728","R":"#D62728","C":"#FF7F0E","P":"#FF7F0E","H":"#17BECF","Y":"#17BECF","-":"#787774",".":"#787774","X":"#787774"},"Zappo":{"I":"#FFA07A","L":"#FFA07A","V":"#FFA07A","A":"#FFA07A","M":"#FFA07A","F":"#FFA07A","W":"#FFA07A","Y":"#FFA07A","K":"#4F46E5","R":"#4F46E5","H":"#4F46E5","D":"#E11D48","E":"#E11D48","S":"#059669","T":"#059669","N":"#059669","Q":"#059669","P":"#D97706","G":"#D97706","C":"#0D9488","-":"#787774",".":"#787774","X":"#787774"},"Taylor":{"A":"#CCFF00","R":"#0000FF","N":"#CC00FF","D":"#FF0000","C":"#FFFF00","Q":"#FF00CC","E":"#FF0066","G":"#FF9900","H":"#0066FF","I":"#66FF00","L":"#33FF00","K":"#6600FF","M":"#00FF00","F":"#00FF66","P":"#FFCC00","S":"#FF3300","T":"#FF6600","W":"#00CCFF","Y":"#00FFCC","V":"#99FF00","-":"#787774",".":"#787774","X":"#787774"},"Hydrophobicity":{"I":"#E11D48","V":"#D9465F","L":"#D97706","F":"#DF8B16","C":"#E59F26","M":"#059669","A":"#0D9488","G":"#149E92","T":"#2587A8","S":"#3375BE","W":"#3D67CD","Y":"#455ADA","P":"#4A50E1","H":"#4F46E5","E":"#4F46E5","Q":"#4F46E5","D":"#4F46E5","N":"#4F46E5","K":"#4338CA","R":"#3730A3","-":"#787774",".":"#787774","X":"#787774"},"Monochromatic":{"A":"#787774","C":"#787774","D":"#787774","E":"#787774","F":"#787774","G":"#787774","H":"#787774","I":"#787774","K":"#787774","L":"#787774","M":"#787774","N":"#787774","P":"#787774","Q":"#787774","R":"#787774","S":"#787774","T":"#787774","V":"#787774","W":"#787774","Y":"#787774","-":"#9A9895",".":"#9A9895","X":"#9A9895"}},"kyte_doolittle":{"I":4.5,"V":4.2,"L":3.8,"F":2.8,"C":2.5,"M":1.9,"A":1.8,"G":-0.4,"T":-0.7,"S":-0.8,"W":-0.9,"Y":-1.3,"P":-1.6,"H":-3.2,"E":-3.5,"Q":-3.5,"D":-3.5,"N":-3.5,"K":-3.9,"R":-4.5,"-":0.0},"citations":[{"label":"Clustal Omega","authors":"Sievers, F. et al.","title":"Fast, scalable generation of high-quality protein multiple sequence alignments using Clustal Omega.","journal":"Molecular Systems Biology 7, 539 (2011).","doi":"10.1038/msb.2011.75","url":"https://doi.org/10.1038/msb.2011.75"},{"label":"EBI Job Dispatcher 2024","authors":"Madeira, F. et al.","title":"The EMBL-EBI Job Dispatcher sequence analysis tools framework in 2024.","journal":"Nucleic Acids Research 52 (W1), W521-W525 (2024).","doi":"10.1093/nar/gkae241","url":"https://doi.org/10.1093/nar/gkae241"},{"label":"EBI Analysis Framework","authors":"Goujon, M. et al.","title":"A new bioinformatics analysis tools framework at EMBL-EBI.","journal":"Nucleic Acids Research 38 (suppl_2), W695-W699 (2010).","doi":"10.1093/nar/gkq313","url":"https://doi.org/10.1093/nar/gkq313"}],"disclaimer":"AS-IS Scientific Disclaimer: Multiple sequence alignments, conservation scores, and phylogenetic guide trees generated by this pipeline are heuristic computational predictions produced via EMBL-EBI Clustal Omega. They must not be treated as definitive structural, clinical, or evolutionary evidence without independent biochemical and experimental validation."}</script>
   <script>
 (function() {
   const dataEl = document.getElementById("msa-data");
@@ -1524,7 +1511,7 @@ pre {
     const isDark = UIState.resolvedTheme === "dark";
     return {
       isDark: isDark,
-      bgCanvas: isDark ? "#0D0E11" : "#FAFAF9",
+      bgBase: isDark ? "#0D0E11" : "#FAFAF9",
       bgSurface: isDark ? "#16171D" : "#FFFFFF",
       border: isDark ? "#292A30" : "#E7E5E4",
       textPrimary: isDark ? "#ECE8E2" : "#1C1917",
@@ -1818,7 +1805,7 @@ pre {
       if (col.position === 1 || col.position % 10 === 0) {
         tick.textContent = String(col.position);
       } else if (col.position % 5 === 0) {
-        tick.textContent = "·";
+        tick.textContent = ".";
       }
       rulerTrackEl.appendChild(tick);
 
@@ -1906,7 +1893,7 @@ pre {
     const bodyEl = document.getElementById("inspector-body");
 
     if (titleEl) {
-      titleEl.textContent = "Column " + col.position + " (Index " + col.index + ") · Consensus '" + col.consensus_aa + "'";
+      titleEl.textContent = "Column " + col.position + " (Index " + col.index + ") - Consensus '" + col.consensus_aa + "'";
     }
     if (badgeEl) {
       if (col.is_invariant) {
@@ -1926,9 +1913,9 @@ pre {
       }).join("  ") || "Gaps Only";
       const perSeqItems = MSA.sequences.map(function(s) {
         return "<code>" + escapeHtml(s.id.split("|").pop()) + ":<strong>" + escapeHtml(s.aligned_sequence[colIdx]) + "</strong></code>";
-      }).join(" &middot; ");
+      }).join(" | ");
       bodyEl.innerHTML =
-        "<div class='mono-inline' style='color:var(--text-primary);'>H = " + col.shannon_entropy.toFixed(4) + " bits &nbsp;|&nbsp; C = " + col.conservation_score.toFixed(4) + " &nbsp;|&nbsp; Gap Rate = " + (col.gap_rate * 100).toFixed(1) + "% &nbsp;|&nbsp; Counts: [" + escapeHtml(distParts) + "]</div>" +
+        "<div class='mono-inline' style='color:var(--text-primary);'>H = " + col.shannon_entropy.toFixed(4) + " bits | C = " + col.conservation_score.toFixed(4) + " | Gap Rate = " + (col.gap_rate * 100).toFixed(1) + "% | Counts: [" + escapeHtml(distParts) + "]</div>" +
         "<div style='margin-top:5px;'>" + perSeqItems + "</div>";
     }
 
@@ -1968,7 +1955,7 @@ pre {
 
     box.innerHTML =
       "<div class='mono-inline' style='font-weight:600;color:var(--text-primary);'>" + escapeHtml(seqId) + "</div>" +
-      "<div class='mono-inline' style='font-size:0.73rem;color:var(--text-secondary);margin:4px 0 8px 0;'>Len: " + (prof ? prof.unaligned_length : "--") + "aa · GRAVY: " + (prof ? prof.gravy_hydropathy.toFixed(3) : "--") + "</div>" +
+      "<div class='mono-inline' style='font-size:0.73rem;color:var(--text-secondary);margin:4px 0 8px 0;'>Len: " + (prof ? prof.unaligned_length : "--") + "aa | GRAVY: " + (prof ? prof.gravy_hydropathy.toFixed(3) : "--") + "</div>" +
       "<div style='font-size:0.72rem;font-weight:600;color:var(--text-secondary);margin-bottom:4px;'>COVERAGE IDENTITY RANKING</div>" +
       topStr;
   }
@@ -2083,11 +2070,11 @@ pre {
         });
         if (tooltipEl) {
           if (r === c) {
-            tooltipEl.innerHTML = "<span class='mono-inline' style='color:var(--text-primary);'>" + escapeHtml(idA) + " (Self Identity)</span> — 100.0% across " + MSA.sequences[r].unaligned_length + " residues.";
+            tooltipEl.innerHTML = "<span class='mono-inline' style='color:var(--text-primary);'>" + escapeHtml(idA) + " (Self Identity)</span> - 100.0% across " + MSA.sequences[r].unaligned_length + " residues.";
           } else if (detail) {
             tooltipEl.innerHTML =
-              "<span class='mono-inline' style='color:var(--text-primary);'><strong>" + escapeHtml(idA.split("|").pop()) + " &harr; " + escapeHtml(idB.split("|").pop()) + "</strong></span> &nbsp;|&nbsp; " +
-              "<span class='mono-inline'>Matches: " + detail.matches + "aa &middot; Global: " + detail.global_identity.toFixed(2) + "% &middot; Coverage: " + detail.coverage_identity.toFixed(2) + "% &middot; Overlap: " + detail.overlap_identity.toFixed(2) + "% &middot; Term Gaps: " + detail.terminal_gaps + "</span>";
+              "<span class='mono-inline' style='color:var(--text-primary);'><strong>" + escapeHtml(idA.split("|").pop()) + " &lt;-&gt; " + escapeHtml(idB.split("|").pop()) + "</strong></span> | " +
+              "<span class='mono-inline'>Matches: " + detail.matches + "aa | Global: " + detail.global_identity.toFixed(2) + "% | Coverage: " + detail.coverage_identity.toFixed(2) + "% | Overlap: " + detail.overlap_identity.toFixed(2) + "% | Term Gaps: " + detail.terminal_gaps + "</span>";
           } else {
             tooltipEl.innerHTML = "<span class='mono-inline'>" + escapeHtml(idA) + " vs " + escapeHtml(idB) + ": " + matrix[r][c].toFixed(2) + "%</span>";
           }
@@ -2129,7 +2116,7 @@ pre {
             "<span class='state-token " + stateCls + "'>" + escapeHtml(stateStr) + "</span>" +
           "</div>" +
           "<div class='mono-inline' style='font-size:0.77rem;margin-top:6px;color:var(--text-secondary);'>" +
-            "Unaligned Pos <strong style='color:var(--text-primary);'>" + feat.unaligned_position + " (" + escapeHtml(feat.reference_aa) + ")</strong> &rarr; " +
+            "Unaligned Pos <strong style='color:var(--text-primary);'>" + feat.unaligned_position + " (" + escapeHtml(feat.reference_aa) + ")</strong> -&gt; " +
             "Aligned Col <strong style='color:var(--text-primary);'>" + feat.alignment_column_position + "</strong> (" + (feat.column_conservation * 100).toFixed(1) + "%)" +
           "</div>" +
           "<div class='mono-inline' style='font-size:0.73rem;margin-top:6px;color:var(--text-secondary);'>" + escapeHtml(resList) + "</div>";
@@ -2148,10 +2135,9 @@ pre {
     });
   }
 
-  // 7. 3D Structural Data Diagram (WebGL Hardware Renderer + Deterministic SVG Projection Fallback)
+  // 7. 3D Structural Data Diagram (Deterministic Software Perspective Projection)
   function init3DStructuralDiagram() {
     const svgViewport = document.getElementById("homology-3d-viewport");
-    const glCanvas = document.getElementById("homology-webgl-canvas");
     const rendererBadge = document.getElementById("renderer-3d-mode-label");
     if (!svgViewport) return;
 
@@ -2161,48 +2147,8 @@ pre {
     const autoRotBtn = document.getElementById("toggle-autorotate-btn");
     const resetViewBtn = document.getElementById("reset-3d-view-btn");
 
-    // Initialize optional WebGL hardware pipeline for lines/points with SVG fallback
-    let gl = null;
-    let glProg = null;
-    let glPosLoc = -1;
-    let glColLoc = -1;
-    let glPtSizeLoc = null;
-    let glBuf = null;
-
-    if (glCanvas) {
-      try {
-        gl = glCanvas.getContext("webgl", { alpha: true, antialias: true }) ||
-             glCanvas.getContext("experimental-webgl", { alpha: true, antialias: true });
-        if (gl) {
-          const vsSrc = "attribute vec2 a_pos; attribute vec4 a_col; uniform float u_pt; varying vec4 v_col; void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); gl_PointSize = u_pt; v_col = a_col; }";
-          const fsSrc = "precision mediump float; varying vec4 v_col; void main(){ gl_FragColor = v_col; }";
-          const vs = gl.createShader(gl.VERTEX_SHADER);
-          gl.shaderSource(vs, vsSrc);
-          gl.compileShader(vs);
-          const fs = gl.createShader(gl.FRAGMENT_SHADER);
-          gl.shaderSource(fs, fsSrc);
-          gl.compileShader(fs);
-          const prog = gl.createProgram();
-          gl.attachShader(prog, vs);
-          gl.attachShader(prog, fs);
-          gl.linkProgram(prog);
-          if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-            glProg = prog;
-            glPosLoc = gl.getAttribLocation(prog, "a_pos");
-            glColLoc = gl.getAttribLocation(prog, "a_col");
-            glPtSizeLoc = gl.getUniformLocation(prog, "u_pt");
-            glBuf = gl.createBuffer();
-          } else {
-            gl = null;
-          }
-        }
-      } catch (e) {
-        gl = null;
-      }
-    }
-
     if (rendererBadge) {
-      rendererBadge.textContent = gl ? "WebGL + SVG Vector Overlay" : "SVG Software Projection";
+      rendererBadge.textContent = "SVG Software Projection";
     }
 
     let animFrameId = null;
@@ -2228,43 +2174,6 @@ pre {
       };
     }
 
-    function drawGlSegments(lineVerts, w, h) {
-      if (!gl || !glProg || !glCanvas) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const cw = Math.max(1, Math.round(w * dpr));
-      const ch = Math.max(1, Math.round(h * dpr));
-      if (glCanvas.width !== cw || glCanvas.height !== ch) {
-        glCanvas.width = cw;
-        glCanvas.height = ch;
-      }
-      gl.viewport(0, 0, cw, ch);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      if (lineVerts.length === 0) return;
-
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.useProgram(glProg);
-      gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineVerts), gl.STREAM_DRAW);
-      gl.enableVertexAttribArray(glPosLoc);
-      gl.vertexAttribPointer(glPosLoc, 2, gl.FLOAT, false, 24, 0);
-      gl.enableVertexAttribArray(glColLoc);
-      gl.vertexAttribPointer(glColLoc, 4, gl.FLOAT, false, 24, 8);
-      gl.uniform1f(glPtSizeLoc, 1.0);
-      gl.drawArrays(gl.LINES, 0, lineVerts.length / 6);
-    }
-
-    function pushGlLine(arr, x1, y1, x2, y2, w, h, hex, alpha) {
-      const c = hexToRgb(hex);
-      const nx1 = (x1 / w) * 2.0 - 1.0;
-      const ny1 = 1.0 - (y1 / h) * 2.0;
-      const nx2 = (x2 / w) * 2.0 - 1.0;
-      const ny2 = 1.0 - (y2 / h) * 2.0;
-      arr.push(nx1, ny1, c.r / 255, c.g / 255, c.b / 255, alpha);
-      arr.push(nx2, ny2, c.r / 255, c.g / 255, c.b / 255, alpha);
-    }
-
     let projectedNodesCache = [];
 
     function renderFrame() {
@@ -2274,7 +2183,6 @@ pre {
       svgViewport.setAttribute("viewBox", "0 0 " + w + " " + h);
 
       const svgEls = [];
-      const glLines = [];
       const nodes = MSA.nodes_3d || [];
       const n = nodes.length;
 
@@ -2302,9 +2210,6 @@ pre {
             const edgeColor = projectedNodesCache[j].color;
             const strokeW = Math.max(1.1, ident / 24.0).toFixed(2);
 
-            if (gl) {
-              pushGlLine(glLines, projectedNodesCache[i].sx, projectedNodesCache[i].sy, projectedNodesCache[j].sx, projectedNodesCache[j].sy, w, h, edgeColor, alpha * 0.55);
-            }
             svgEls.push(
               '<line x1="' + projectedNodesCache[i].sx.toFixed(1) + '" y1="' + projectedNodesCache[i].sy.toFixed(1) +
               '" x2="' + projectedNodesCache[j].sx.toFixed(1) + '" y2="' + projectedNodesCache[j].sy.toFixed(1) +
@@ -2339,7 +2244,7 @@ pre {
           );
         });
       } else {
-        // 3D Conservation Landscape Coordinate Plot (gridlines allowed on coordinate axes)
+        // 3D Conservation Landscape Coordinate Plot (gridlines on coordinate axes)
         projectedNodesCache = [];
         const cols = MSA.columns || [];
         const seqs = MSA.sequences || [];
@@ -2362,17 +2267,12 @@ pre {
           const st = stateMap[seqId] || { color: SEMANTIC_COLORS.teal };
           const zOffset = (sIdx - (seqs.length - 1) / 2.0) * 38.0;
           const pts = [];
-          let prevPt = null;
           for (let cIdx = 0; cIdx < cols.length; cIdx += step) {
             const col = cols[cIdx];
             const xCoord = ((cIdx / Math.max(1, cols.length - 1)) - 0.5) * 310.0;
             const yCoord = (0.5 - col.conservation_score) * 140.0;
             const pt = project3D(xCoord, yCoord, zOffset, w, h);
             pts.push(pt.sx.toFixed(1) + "," + pt.sy.toFixed(1));
-            if (gl && prevPt) {
-              pushGlLine(glLines, prevPt.sx, prevPt.sy, pt.sx, pt.sy, w, h, st.color, 0.45);
-            }
-            prevPt = pt;
           }
           const strokeW = (UIState.highlightSeqId === seqId) ? "2.8" : "1.75";
           svgEls.push(
@@ -2381,7 +2281,6 @@ pre {
         }
       }
 
-      drawGlSegments(glLines, w, h);
       svgViewport.innerHTML = svgEls.join("");
     }
 
@@ -2788,12 +2687,12 @@ pre {
         });
         if (motifBanner) {
           motifBanner.classList.remove("hidden");
-          motifBanner.textContent = "REGEX /" + pat + "/gi — " + totalMatches + " match(es) across " + UIState.motifMatchedCols.size + " aligned column(s).";
+          motifBanner.textContent = "REGEX /" + pat + "/gi - " + totalMatches + " match(es) across " + UIState.motifMatchedCols.size + " aligned column(s).";
         }
       } catch (err) {
         if (motifBanner) {
           motifBanner.classList.remove("hidden");
-          motifBanner.textContent = "REGEX ERROR — " + err.message;
+          motifBanner.textContent = "REGEX ERROR - " + err.message;
         }
       }
       renderAlignmentTracks();

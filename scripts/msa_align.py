@@ -19,7 +19,7 @@
 #     "python-dotenv",
 # ]
 # ///
-"""Enhanced EMBL-EBI Clustal Omega REST API client and deterministic mock engine.
+"""EMBL-EBI Clustal Omega REST API client and deterministic mock engine.
 
 Supports 1.0 QPS rate-limited job submission, status polling, multi-format
 artifact retrieval (FASTA alignment, Percent Identity Matrix, Newick guide tree),
@@ -217,17 +217,25 @@ def _parse_env_file(env_path: Path) -> None:
         pass
 
 
+def _format_rel_path(path: Path) -> str:
+    """Format a path relative to the current working directory when possible."""
+    try:
+        return os.path.relpath(path, Path.cwd())
+    except ValueError:
+        return path.name
+
+
 def load_user_email() -> Optional[str]:
-    """Load USER_EMAIL from environment variables, ~/.env, or workspace .env."""
-    home_env = Path.home() / ".env"
+    """Load USER_EMAIL from environment variables or workspace .env."""
+    cwd_env = Path.cwd() / ".env"
     local_env = resolve_workspace_root() / ".env"
     if _dotenv_load is not None:
-        if home_env.is_file():
-            _dotenv_load(home_env, override=False)
+        if cwd_env.is_file():
+            _dotenv_load(cwd_env, override=False)
         if local_env.is_file():
             _dotenv_load(local_env, override=False)
     else:
-        _parse_env_file(home_env)
+        _parse_env_file(cwd_env)
         _parse_env_file(local_env)
 
     email = os.environ.get("USER_EMAIL", "").strip()
@@ -694,7 +702,7 @@ def run_alignment(
         if not email:
             raise MSAValidationError(
                 "USER_EMAIL environment variable is required for live EMBL-EBI Clustal Omega "
-                "requests. Set USER_EMAIL in your environment or ~/.env, or pass --mock for "
+                "requests. Set USER_EMAIL in your environment or .env, or pass --mock for "
                 "offline execution."
             )
         aligned_fasta, pim_data, tree_data = submit_and_poll_ebi(
@@ -706,23 +714,23 @@ def run_alignment(
 
     output_fasta.parent.mkdir(parents=True, exist_ok=True)
     output_fasta.write_text(aligned_fasta, encoding="utf-8")
-    logger.info("Saved aligned FASTA to %s", output_fasta)
+    logger.info("Saved aligned FASTA to %s", _format_rel_path(output_fasta))
 
     if output_pim is not None:
         output_pim.parent.mkdir(parents=True, exist_ok=True)
         output_pim.write_text(pim_data, encoding="utf-8")
-        logger.info("Saved Percent Identity Matrix to %s", output_pim)
+        logger.info("Saved Percent Identity Matrix to %s", _format_rel_path(output_pim))
 
     if output_tree is not None:
         output_tree.parent.mkdir(parents=True, exist_ok=True)
         output_tree.write_text(tree_data, encoding="utf-8")
-        logger.info("Saved Newick phylogenetic guide tree to %s", output_tree)
+        logger.info("Saved Newick phylogenetic guide tree to %s", _format_rel_path(output_tree))
 
     return {
-        "input_fasta": str(input_fasta),
-        "output_fasta": str(output_fasta),
-        "output_pim": str(output_pim) if output_pim else None,
-        "output_tree": str(output_tree) if output_tree else None,
+        "input_fasta": _format_rel_path(input_fasta),
+        "output_fasta": _format_rel_path(output_fasta),
+        "output_pim": _format_rel_path(output_pim) if output_pim else None,
+        "output_tree": _format_rel_path(output_tree) if output_tree else None,
         "num_sequences": len(records),
         "mock": mock,
     }

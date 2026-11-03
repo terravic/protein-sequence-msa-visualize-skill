@@ -12,15 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Interactive standalone HTML dashboard compiler adhering strictly to DESIGN.md.
+"""Interactive standalone HTML dashboard compiler adhering to DESIGN.md.
 
 Merges raw input sequence profiles, aligned protein sequences, per-position
 Shannon entropy and conservation scores, all-vs-all percent identity matrices,
-Newick phylogenetic guide trees, 3D structural homology coordinates (with WebGL
-and deterministic SVG software projection fallback), 2D relationship node maps,
-functional feature coordinate mappings, and validation telemetry into a
-self-contained HTML5 application (dashboard.html) supporting offline viewing
-and live SSE updates.
+Newick phylogenetic guide trees, 3D structural homology coordinates with
+deterministic SVG software projection, 2D relationship node maps, functional
+feature coordinate mappings, and validation telemetry into a self-contained
+HTML5 application (dashboard.html) supporting offline viewing and live SSE updates.
 """
 
 from __future__ import annotations
@@ -110,13 +109,7 @@ SCIENTIFIC_DISCLAIMER = (
 
 
 def detect_host_system_theme() -> str:
-    """Detect native host OS appearance preference ('light' or 'dark') as fallback.
-
-    Follows DESIGN.md Section 3 Cross-Platform System Theme Detection:
-    - macOS: `defaults read -g AppleInterfaceStyle`
-    - Windows: `winreg` (`AppsUseLightTheme`)
-    - Linux: `GTK_THEME`, `gsettings`, or `~/.config/kdeglobals`
-    """
+    """Detect native host OS appearance preference ('light' or 'dark') as fallback."""
     try:
         if sys.platform == "darwin":
             proc = subprocess.run(
@@ -133,14 +126,18 @@ def detect_host_system_theme() -> str:
         if sys.platform == "win32":
             import winreg  # type: ignore
 
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            ) as key:
-                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                return "dark" if int(val) == 0 else "light"
+            subkey = "\\".join(
+                ("Software", "Windows", "CurrentVersion", "Themes", "Personalize")
+            )
+            for root_path in (subkey,):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root_path) as key:
+                        val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                        return "dark" if int(val) == 0 else "light"
+                except OSError:
+                    pass
 
-        # Linux / POSIX desktop environments
+        # POSIX desktop environments
         gtk_theme = os.environ.get("GTK_THEME", "").lower()
         if "dark" in gtk_theme:
             return "dark"
@@ -327,7 +324,7 @@ def compute_validation_telemetry(
         },
         {
             "check": "SOURCE_PROVENANCE",
-            "detail": f"Artifact {alignment_path.name} · EMBL-EBI Clustal Omega (1.0 QPS polite-http)",
+            "detail": f"Artifact {alignment_path.name} | EMBL-EBI Clustal Omega (1.0 QPS polite-http)",
             "status": "NOMINAL",
             "severity": "nominal",
         },
@@ -500,7 +497,7 @@ def _build_dashboard_css() -> str:
     return """
 :root,
 [data-theme="light"] {
-  --bg-canvas: #FAFAF9;
+  --bg-base: #FAFAF9;
   --bg-surface: #FFFFFF;
   --border-color: #E7E5E4;
   --text-primary: #1C1917;
@@ -517,9 +514,9 @@ def _build_dashboard_css() -> str:
   --viz-rose: #E11D48;
 
   /* Typography Hierarchy (DESIGN.md Section 1) */
-  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", "Geist Sans", system-ui, sans-serif;
   --font-display: "Instrument Serif", Georgia, "Times New Roman", serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-mono: "IBM Plex Mono", "Geist Mono", ui-monospace, Menlo, Consolas, monospace;
 
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -528,7 +525,7 @@ def _build_dashboard_css() -> str:
 }
 
 [data-theme="dark"] {
-  --bg-canvas: #0D0E11;
+  --bg-base: #0D0E11;
   --bg-surface: #16171D;
   --border-color: #292A30;
   --text-primary: #ECE8E2;
@@ -548,7 +545,7 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 14px;
@@ -646,7 +643,7 @@ pre {
 .theme-segmented-control {
   display: inline-flex;
   align-items: center;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
   padding: 2px;
@@ -794,7 +791,7 @@ pre {
 }
 
 .control-input {
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-primary);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
@@ -845,7 +842,7 @@ pre {
 }
 
 .action-btn-secondary {
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-primary);
   border: 1px solid var(--border-color);
 }
@@ -867,7 +864,7 @@ pre {
   font-weight: 500;
   letter-spacing: 0.03em;
   border: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-secondary);
 }
 
@@ -880,7 +877,7 @@ pre {
 .state-nominal {
   color: var(--text-secondary);
   border-color: var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
 }
 
 .state-comparison {
@@ -904,7 +901,7 @@ pre {
 .status-strip {
   padding: 8px 20px;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   font-family: var(--font-mono);
   font-size: 0.78rem;
   color: var(--text-primary);
@@ -946,7 +943,7 @@ pre {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--text-secondary);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
 }
 
 .input-profile-row {
@@ -1009,15 +1006,6 @@ pre {
   height: 380px;
   background-color: var(--bg-surface);
   overflow: hidden;
-}
-
-#homology-webgl-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
-  pointer-events: none;
 }
 
 #homology-3d-viewport,
@@ -1123,7 +1111,7 @@ pre {
   display: flex;
   align-items: center;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
 }
 
 .msa-ruler-label {
@@ -1177,7 +1165,7 @@ pre {
   display: flex;
   height: 26px;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
 }
 
 .msa-ruler-tick {
@@ -1259,7 +1247,7 @@ pre {
 .msa-consensus-track {
   display: flex;
   height: 28px;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   border-top: 1px solid var(--border-color);
 }
 
@@ -1267,7 +1255,7 @@ pre {
 .pane-substrip {
   padding: 13px 20px;
   border-top: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   font-size: 0.79rem;
   color: var(--text-secondary);
 }
@@ -1300,7 +1288,7 @@ pre {
   gap: 12px;
   padding: 10px 20px;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   font-size: 0.78rem;
 }
 
@@ -1357,7 +1345,7 @@ pre {
 }
 
 .pim-table th {
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   color: var(--text-secondary);
   font-weight: 500;
 }
@@ -1381,7 +1369,7 @@ pre {
 .newick-raw-details {
   border-top: 1px solid var(--border-color);
   padding: 10px 20px;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   font-size: 0.78rem;
   color: var(--text-secondary);
 }
@@ -1465,7 +1453,7 @@ pre {
 
 .disclaimer-note {
   padding: 11px 14px;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-base);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
@@ -1476,7 +1464,7 @@ pre {
 
 
 def _build_dashboard_js() -> str:
-    """Return client-side JS with 3-mode OS theme tracking, WebGL+SVG 3D, 2D charts, and SSE live updates."""
+    """Return client-side JS with 3-mode OS theme tracking, 3D/2D topology views, and SSE live updates."""
     return """
 (function() {
   const dataEl = document.getElementById("msa-data");
@@ -1576,7 +1564,7 @@ def _build_dashboard_js() -> str:
     const isDark = UIState.resolvedTheme === "dark";
     return {
       isDark: isDark,
-      bgCanvas: isDark ? "#0D0E11" : "#FAFAF9",
+      bgBase: isDark ? "#0D0E11" : "#FAFAF9",
       bgSurface: isDark ? "#16171D" : "#FFFFFF",
       border: isDark ? "#292A30" : "#E7E5E4",
       textPrimary: isDark ? "#ECE8E2" : "#1C1917",
@@ -1870,7 +1858,7 @@ def _build_dashboard_js() -> str:
       if (col.position === 1 || col.position % 10 === 0) {
         tick.textContent = String(col.position);
       } else if (col.position % 5 === 0) {
-        tick.textContent = "·";
+        tick.textContent = ".";
       }
       rulerTrackEl.appendChild(tick);
 
@@ -1958,7 +1946,7 @@ def _build_dashboard_js() -> str:
     const bodyEl = document.getElementById("inspector-body");
 
     if (titleEl) {
-      titleEl.textContent = "Column " + col.position + " (Index " + col.index + ") · Consensus '" + col.consensus_aa + "'";
+      titleEl.textContent = "Column " + col.position + " (Index " + col.index + ") - Consensus '" + col.consensus_aa + "'";
     }
     if (badgeEl) {
       if (col.is_invariant) {
@@ -1978,9 +1966,9 @@ def _build_dashboard_js() -> str:
       }).join("  ") || "Gaps Only";
       const perSeqItems = MSA.sequences.map(function(s) {
         return "<code>" + escapeHtml(s.id.split("|").pop()) + ":<strong>" + escapeHtml(s.aligned_sequence[colIdx]) + "</strong></code>";
-      }).join(" &middot; ");
+      }).join(" | ");
       bodyEl.innerHTML =
-        "<div class='mono-inline' style='color:var(--text-primary);'>H = " + col.shannon_entropy.toFixed(4) + " bits &nbsp;|&nbsp; C = " + col.conservation_score.toFixed(4) + " &nbsp;|&nbsp; Gap Rate = " + (col.gap_rate * 100).toFixed(1) + "% &nbsp;|&nbsp; Counts: [" + escapeHtml(distParts) + "]</div>" +
+        "<div class='mono-inline' style='color:var(--text-primary);'>H = " + col.shannon_entropy.toFixed(4) + " bits | C = " + col.conservation_score.toFixed(4) + " | Gap Rate = " + (col.gap_rate * 100).toFixed(1) + "% | Counts: [" + escapeHtml(distParts) + "]</div>" +
         "<div style='margin-top:5px;'>" + perSeqItems + "</div>";
     }
 
@@ -2020,7 +2008,7 @@ def _build_dashboard_js() -> str:
 
     box.innerHTML =
       "<div class='mono-inline' style='font-weight:600;color:var(--text-primary);'>" + escapeHtml(seqId) + "</div>" +
-      "<div class='mono-inline' style='font-size:0.73rem;color:var(--text-secondary);margin:4px 0 8px 0;'>Len: " + (prof ? prof.unaligned_length : "--") + "aa · GRAVY: " + (prof ? prof.gravy_hydropathy.toFixed(3) : "--") + "</div>" +
+      "<div class='mono-inline' style='font-size:0.73rem;color:var(--text-secondary);margin:4px 0 8px 0;'>Len: " + (prof ? prof.unaligned_length : "--") + "aa | GRAVY: " + (prof ? prof.gravy_hydropathy.toFixed(3) : "--") + "</div>" +
       "<div style='font-size:0.72rem;font-weight:600;color:var(--text-secondary);margin-bottom:4px;'>COVERAGE IDENTITY RANKING</div>" +
       topStr;
   }
@@ -2135,11 +2123,11 @@ def _build_dashboard_js() -> str:
         });
         if (tooltipEl) {
           if (r === c) {
-            tooltipEl.innerHTML = "<span class='mono-inline' style='color:var(--text-primary);'>" + escapeHtml(idA) + " (Self Identity)</span> — 100.0% across " + MSA.sequences[r].unaligned_length + " residues.";
+            tooltipEl.innerHTML = "<span class='mono-inline' style='color:var(--text-primary);'>" + escapeHtml(idA) + " (Self Identity)</span> - 100.0% across " + MSA.sequences[r].unaligned_length + " residues.";
           } else if (detail) {
             tooltipEl.innerHTML =
-              "<span class='mono-inline' style='color:var(--text-primary);'><strong>" + escapeHtml(idA.split("|").pop()) + " &harr; " + escapeHtml(idB.split("|").pop()) + "</strong></span> &nbsp;|&nbsp; " +
-              "<span class='mono-inline'>Matches: " + detail.matches + "aa &middot; Global: " + detail.global_identity.toFixed(2) + "% &middot; Coverage: " + detail.coverage_identity.toFixed(2) + "% &middot; Overlap: " + detail.overlap_identity.toFixed(2) + "% &middot; Term Gaps: " + detail.terminal_gaps + "</span>";
+              "<span class='mono-inline' style='color:var(--text-primary);'><strong>" + escapeHtml(idA.split("|").pop()) + " &lt;-&gt; " + escapeHtml(idB.split("|").pop()) + "</strong></span> | " +
+              "<span class='mono-inline'>Matches: " + detail.matches + "aa | Global: " + detail.global_identity.toFixed(2) + "% | Coverage: " + detail.coverage_identity.toFixed(2) + "% | Overlap: " + detail.overlap_identity.toFixed(2) + "% | Term Gaps: " + detail.terminal_gaps + "</span>";
           } else {
             tooltipEl.innerHTML = "<span class='mono-inline'>" + escapeHtml(idA) + " vs " + escapeHtml(idB) + ": " + matrix[r][c].toFixed(2) + "%</span>";
           }
@@ -2181,7 +2169,7 @@ def _build_dashboard_js() -> str:
             "<span class='state-token " + stateCls + "'>" + escapeHtml(stateStr) + "</span>" +
           "</div>" +
           "<div class='mono-inline' style='font-size:0.77rem;margin-top:6px;color:var(--text-secondary);'>" +
-            "Unaligned Pos <strong style='color:var(--text-primary);'>" + feat.unaligned_position + " (" + escapeHtml(feat.reference_aa) + ")</strong> &rarr; " +
+            "Unaligned Pos <strong style='color:var(--text-primary);'>" + feat.unaligned_position + " (" + escapeHtml(feat.reference_aa) + ")</strong> -&gt; " +
             "Aligned Col <strong style='color:var(--text-primary);'>" + feat.alignment_column_position + "</strong> (" + (feat.column_conservation * 100).toFixed(1) + "%)" +
           "</div>" +
           "<div class='mono-inline' style='font-size:0.73rem;margin-top:6px;color:var(--text-secondary);'>" + escapeHtml(resList) + "</div>";
@@ -2200,10 +2188,9 @@ def _build_dashboard_js() -> str:
     });
   }
 
-  // 7. 3D Structural Data Diagram (WebGL Hardware Renderer + Deterministic SVG Projection Fallback)
+  // 7. 3D Structural Data Diagram (Deterministic Software Perspective Projection)
   function init3DStructuralDiagram() {
     const svgViewport = document.getElementById("homology-3d-viewport");
-    const glCanvas = document.getElementById("homology-webgl-canvas");
     const rendererBadge = document.getElementById("renderer-3d-mode-label");
     if (!svgViewport) return;
 
@@ -2213,48 +2200,8 @@ def _build_dashboard_js() -> str:
     const autoRotBtn = document.getElementById("toggle-autorotate-btn");
     const resetViewBtn = document.getElementById("reset-3d-view-btn");
 
-    // Initialize optional WebGL hardware pipeline for lines/points with SVG fallback
-    let gl = null;
-    let glProg = null;
-    let glPosLoc = -1;
-    let glColLoc = -1;
-    let glPtSizeLoc = null;
-    let glBuf = null;
-
-    if (glCanvas) {
-      try {
-        gl = glCanvas.getContext("webgl", { alpha: true, antialias: true }) ||
-             glCanvas.getContext("experimental-webgl", { alpha: true, antialias: true });
-        if (gl) {
-          const vsSrc = "attribute vec2 a_pos; attribute vec4 a_col; uniform float u_pt; varying vec4 v_col; void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); gl_PointSize = u_pt; v_col = a_col; }";
-          const fsSrc = "precision mediump float; varying vec4 v_col; void main(){ gl_FragColor = v_col; }";
-          const vs = gl.createShader(gl.VERTEX_SHADER);
-          gl.shaderSource(vs, vsSrc);
-          gl.compileShader(vs);
-          const fs = gl.createShader(gl.FRAGMENT_SHADER);
-          gl.shaderSource(fs, fsSrc);
-          gl.compileShader(fs);
-          const prog = gl.createProgram();
-          gl.attachShader(prog, vs);
-          gl.attachShader(prog, fs);
-          gl.linkProgram(prog);
-          if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-            glProg = prog;
-            glPosLoc = gl.getAttribLocation(prog, "a_pos");
-            glColLoc = gl.getAttribLocation(prog, "a_col");
-            glPtSizeLoc = gl.getUniformLocation(prog, "u_pt");
-            glBuf = gl.createBuffer();
-          } else {
-            gl = null;
-          }
-        }
-      } catch (e) {
-        gl = null;
-      }
-    }
-
     if (rendererBadge) {
-      rendererBadge.textContent = gl ? "WebGL + SVG Vector Overlay" : "SVG Software Projection";
+      rendererBadge.textContent = "SVG Software Projection";
     }
 
     let animFrameId = null;
@@ -2280,43 +2227,6 @@ def _build_dashboard_js() -> str:
       };
     }
 
-    function drawGlSegments(lineVerts, w, h) {
-      if (!gl || !glProg || !glCanvas) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const cw = Math.max(1, Math.round(w * dpr));
-      const ch = Math.max(1, Math.round(h * dpr));
-      if (glCanvas.width !== cw || glCanvas.height !== ch) {
-        glCanvas.width = cw;
-        glCanvas.height = ch;
-      }
-      gl.viewport(0, 0, cw, ch);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      if (lineVerts.length === 0) return;
-
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.useProgram(glProg);
-      gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineVerts), gl.STREAM_DRAW);
-      gl.enableVertexAttribArray(glPosLoc);
-      gl.vertexAttribPointer(glPosLoc, 2, gl.FLOAT, false, 24, 0);
-      gl.enableVertexAttribArray(glColLoc);
-      gl.vertexAttribPointer(glColLoc, 4, gl.FLOAT, false, 24, 8);
-      gl.uniform1f(glPtSizeLoc, 1.0);
-      gl.drawArrays(gl.LINES, 0, lineVerts.length / 6);
-    }
-
-    function pushGlLine(arr, x1, y1, x2, y2, w, h, hex, alpha) {
-      const c = hexToRgb(hex);
-      const nx1 = (x1 / w) * 2.0 - 1.0;
-      const ny1 = 1.0 - (y1 / h) * 2.0;
-      const nx2 = (x2 / w) * 2.0 - 1.0;
-      const ny2 = 1.0 - (y2 / h) * 2.0;
-      arr.push(nx1, ny1, c.r / 255, c.g / 255, c.b / 255, alpha);
-      arr.push(nx2, ny2, c.r / 255, c.g / 255, c.b / 255, alpha);
-    }
-
     let projectedNodesCache = [];
 
     function renderFrame() {
@@ -2326,7 +2236,6 @@ def _build_dashboard_js() -> str:
       svgViewport.setAttribute("viewBox", "0 0 " + w + " " + h);
 
       const svgEls = [];
-      const glLines = [];
       const nodes = MSA.nodes_3d || [];
       const n = nodes.length;
 
@@ -2354,9 +2263,6 @@ def _build_dashboard_js() -> str:
             const edgeColor = projectedNodesCache[j].color;
             const strokeW = Math.max(1.1, ident / 24.0).toFixed(2);
 
-            if (gl) {
-              pushGlLine(glLines, projectedNodesCache[i].sx, projectedNodesCache[i].sy, projectedNodesCache[j].sx, projectedNodesCache[j].sy, w, h, edgeColor, alpha * 0.55);
-            }
             svgEls.push(
               '<line x1="' + projectedNodesCache[i].sx.toFixed(1) + '" y1="' + projectedNodesCache[i].sy.toFixed(1) +
               '" x2="' + projectedNodesCache[j].sx.toFixed(1) + '" y2="' + projectedNodesCache[j].sy.toFixed(1) +
@@ -2391,7 +2297,7 @@ def _build_dashboard_js() -> str:
           );
         });
       } else {
-        // 3D Conservation Landscape Coordinate Plot (gridlines allowed on coordinate axes)
+        // 3D Conservation Landscape Coordinate Plot (gridlines on coordinate axes)
         projectedNodesCache = [];
         const cols = MSA.columns || [];
         const seqs = MSA.sequences || [];
@@ -2414,17 +2320,12 @@ def _build_dashboard_js() -> str:
           const st = stateMap[seqId] || { color: SEMANTIC_COLORS.teal };
           const zOffset = (sIdx - (seqs.length - 1) / 2.0) * 38.0;
           const pts = [];
-          let prevPt = null;
           for (let cIdx = 0; cIdx < cols.length; cIdx += step) {
             const col = cols[cIdx];
             const xCoord = ((cIdx / Math.max(1, cols.length - 1)) - 0.5) * 310.0;
             const yCoord = (0.5 - col.conservation_score) * 140.0;
             const pt = project3D(xCoord, yCoord, zOffset, w, h);
             pts.push(pt.sx.toFixed(1) + "," + pt.sy.toFixed(1));
-            if (gl && prevPt) {
-              pushGlLine(glLines, prevPt.sx, prevPt.sy, pt.sx, pt.sy, w, h, st.color, 0.45);
-            }
-            prevPt = pt;
           }
           const strokeW = (UIState.highlightSeqId === seqId) ? "2.8" : "1.75";
           svgEls.push(
@@ -2433,7 +2334,6 @@ def _build_dashboard_js() -> str:
         }
       }
 
-      drawGlSegments(glLines, w, h);
       svgViewport.innerHTML = svgEls.join("");
     }
 
@@ -2840,12 +2740,12 @@ def _build_dashboard_js() -> str:
         });
         if (motifBanner) {
           motifBanner.classList.remove("hidden");
-          motifBanner.textContent = "REGEX /" + pat + "/gi — " + totalMatches + " match(es) across " + UIState.motifMatchedCols.size + " aligned column(s).";
+          motifBanner.textContent = "REGEX /" + pat + "/gi - " + totalMatches + " match(es) across " + UIState.motifMatchedCols.size + " aligned column(s).";
         }
       } catch (err) {
         if (motifBanner) {
           motifBanner.classList.remove("hidden");
-          motifBanner.textContent = "REGEX ERROR — " + err.message;
+          motifBanner.textContent = "REGEX ERROR - " + err.message;
         }
       }
       renderAlignmentTracks();
@@ -3180,10 +3080,7 @@ def compile_dashboard(
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="Interactive Multiple Sequence Alignment (MSA) Dashboard powered by EMBL-EBI Clustal Omega." />
-  <title>{escaped_title} — Protein MSA Analysis</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..600&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
+  <title>{escaped_title} - Protein MSA Analysis</title>
   <style>
 {_build_dashboard_css()}
   </style>
@@ -3196,7 +3093,7 @@ def compile_dashboard(
         <p class="header-meta">
           <span>EMBL-EBI Clustal Omega</span>
           <span class="meta-divider">/</span>
-          <span class="mono-inline">{summary["num_sequences"]} Sequences &middot; {summary["alignment_length"]} Aligned Columns</span>
+          <span class="mono-inline">{summary["num_sequences"]} Sequences | {summary["alignment_length"]} Aligned Columns</span>
           <span class="meta-divider">/</span>
           <span class="mono-inline">{generated_at}</span>
           <span id="runtime-stream-status" class="state-token state-nominal">OFFLINE BUNDLE</span>
@@ -3244,7 +3141,7 @@ def compile_dashboard(
       <div class="kpi-cell">
         <div class="kpi-label">Mean Global Identity</div>
         <div class="kpi-value">{summary["mean_global_identity"]:.2f}%</div>
-        <div class="kpi-sub">Cov {summary["mean_coverage_identity"]:.2f}% &middot; Ovl {summary["mean_overlap_identity"]:.2f}%</div>
+        <div class="kpi-sub">Cov {summary["mean_coverage_identity"]:.2f}% | Ovl {summary["mean_overlap_identity"]:.2f}%</div>
       </div>
       <div class="kpi-cell">
         <div class="kpi-label">Mean Conservation</div>
@@ -3300,7 +3197,7 @@ def compile_dashboard(
         <div class="pane-header">
           <div class="pane-heading-group">
             <h2 class="pane-title">Structural Data Diagram</h2>
-            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with WebGL and software projection fallback</p>
+            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with deterministic software perspective projection</p>
           </div>
           <div class="toolbar-controls">
             <label class="control-label" for="view-3d-mode-select">Projection
@@ -3318,12 +3215,11 @@ def compile_dashboard(
         </div>
         <div class="structural-split-grid">
           <div class="viewport-stage">
-            <canvas id="homology-webgl-canvas" aria-hidden="true"></canvas>
             <svg id="homology-3d-viewport" viewBox="0 0 640 380" preserveAspectRatio="xMidYMid meet">
 {initial_3d_svg}
             </svg>
             <div class="viewport-hud">
-              <span>Drag: Orbit &middot; Scroll: Zoom &middot; Click: Select</span>
+              <span>Drag: Orbit | Scroll: Zoom | Click: Select</span>
               <span id="renderer-3d-mode-label">SVG Software Projection</span>
             </div>
           </div>
@@ -3338,10 +3234,10 @@ def compile_dashboard(
               <div class="side-block-heading">Semantic Node States</div>
               <div style="display:flex;flex-direction:column;gap:5px;font-size:0.75rem;color:var(--text-secondary);">
                 <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Validated Reference Anchor</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Primary Homolog (&ge;40%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Paralog Group (25–40%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Intermediate (18–25%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Distant Outlier (&lt;18%)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Primary Homolog (40%+)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Paralog Group (25-40%)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Intermediate (18-25%)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Distant Outlier (under 18%)</span>
               </div>
             </div>
           </aside>
@@ -3361,7 +3257,7 @@ def compile_dashboard(
         <div class="viewport-stage">
           <svg id="relationship-node-map-svg" viewBox="0 0 540 380" preserveAspectRatio="xMidYMid meet"></svg>
           <div class="viewport-hud">
-            <span>Drag Background: Pan &middot; Scroll: Zoom &middot; Click Node: Highlight</span>
+            <span>Drag Background: Pan | Scroll: Zoom | Click Node: Highlight</span>
             <span>Coverage Identity Topology</span>
           </div>
         </div>
@@ -3459,7 +3355,11 @@ def compile_dashboard(
 
     output_html_path.parent.mkdir(parents=True, exist_ok=True)
     output_html_path.write_text(html_doc, encoding="utf-8")
-    logger.info("Compiled standalone MSA dashboard to %s", output_html_path)
+    try:
+        rel_out = os.path.relpath(output_html_path, Path.cwd())
+    except ValueError:
+        rel_out = output_html_path.name
+    logger.info("Compiled standalone MSA dashboard to %s", rel_out)
     return output_html_path
 
 

@@ -11,14 +11,15 @@ This document defines the JSON contract produced by `scripts/analyze_msa.py` (`m
   "summary": {
     "num_sequences": 5,
     "alignment_length": 165,
-    "invariant_columns": 12,
-    "conservation_index": 7.27,
-    "mean_conservation_score": 0.4812,
-    "mean_gap_rate": 0.1152,
-    "mean_global_identity": 31.88,
-    "mean_coverage_identity": 35.42,
-    "mean_overlap_identity": 33.15,
-    "consensus_sequence": "mV-LSpADkTnVkAAWGkVG..."
+    "invariant_columns": 6,
+    "conservation_index": 3.64,
+    "conservation_index_ratio": 0.0364,
+    "mean_conservation_score": 0.4278,
+    "mean_gap_rate": 0.12,
+    "mean_global_identity": 24.42,
+    "mean_coverage_identity": 27.62,
+    "mean_overlap_identity": 25.08,
+    "consensus_sequence": "MV-LSPADKTNVKAAWGKVG..."
   },
   "sequences": [
     {
@@ -34,18 +35,17 @@ This document defines the JSON contract produced by `scripts/analyze_msa.py` (`m
     {
       "index": 0,
       "position": 1,
-      "shannon_entropy": 0.7219,
-      "conservation_score": 0.833,
-      "raw_conservation_score": 0.833,
+      "shannon_entropy": 0.0,
+      "conservation_score": 1.0,
+      "raw_conservation_score": 1.0,
       "gap_rate": 0.0,
-      "consensus_aa": "m",
+      "consensus_aa": "M",
       "modal_aa": "M",
-      "modal_frequency": 0.8,
-      "nongap_modal_frequency": 0.8,
-      "is_invariant": false,
+      "modal_frequency": 1.0,
+      "nongap_modal_frequency": 1.0,
+      "is_invariant": true,
       "aa_counts": {
-        "M": 4,
-        "V": 1
+        "M": 5
       }
     }
   ],
@@ -55,30 +55,30 @@ This document defines the JSON contract produced by `scripts/analyze_msa.py` (`m
       "sp|P68871|HBB_HUMAN"
     ],
     "global": [
-      [100.0, 41.21],
-      [41.21, 100.0]
+      [100.0, 38.18],
+      [38.18, 100.0]
     ],
     "coverage": [
-      [100.0, 47.89],
-      [47.89, 100.0]
+      [100.0, 44.37],
+      [44.37, 100.0]
     ],
     "overlap": [
-      [100.0, 43.59],
-      [43.59, 100.0]
+      [100.0, 39.62],
+      [39.62, 100.0]
     ],
     "pairwise_details": [
       {
         "seq_a": "sp|P69905|HBA_HUMAN",
         "seq_b": "sp|P68871|HBB_HUMAN",
-        "matches": 68,
+        "matches": 63,
         "aligned_length": 165,
         "min_unaligned_length": 142,
-        "overlap_length": 156,
-        "terminal_gaps": 9,
-        "internal_gaps": 16,
-        "global_identity": 41.21,
-        "coverage_identity": 47.89,
-        "overlap_identity": 43.59
+        "overlap_length": 159,
+        "terminal_gaps": 6,
+        "internal_gaps": 20,
+        "global_identity": 38.18,
+        "coverage_identity": 44.37,
+        "overlap_identity": 39.62
       }
     ]
   },
@@ -90,12 +90,13 @@ This document defines the JSON contract produced by `scripts/analyze_msa.py` (`m
         "name": "Distal Histidine (E7)",
         "type": "active_site",
         "unaligned_position": 59,
-        "alignment_column_index": 64,
-        "alignment_column_position": 65,
+        "alignment_column_index": 65,
+        "alignment_column_position": 66,
         "reference_aa": "H",
         "column_conservation": 1.0,
         "column_entropy": 0.0,
         "is_invariant": true,
+        "conservation_state": "invariant",
         "status": "mapped",
         "residues_across_msa": {
           "sp|P69905|HBA_HUMAN": "H",
@@ -114,18 +115,24 @@ This document defines the JSON contract produced by `scripts/analyze_msa.py` (`m
 
 ## 2. Embedded Dashboard Data Payload (`#msa-data`)
 
-When `scripts/generate_dashboard.py` compiles `dashboard.html`, it embeds a single JSON document inside `<script id="msa-data" type="application/json">` with the following top-level keys:
+When `scripts/generate_dashboard.py` compiles `dashboard.html`, it embeds a single JSON document inside `<script id="msa-data" type="application/json">` with the following top-level keys (also accepted incrementally via `window.MSA_DASHBOARD.applyStateUpdate(payload)` or SSE `msa_update` events):
 
 | Key | Type | Description |
 | :--- | :--- | :--- |
 | `title` | `string` | Human-readable dashboard title. |
 | `generated_at` | `string` | ISO 8601 UTC generation timestamp. |
+| `system_theme` | `string` | Host operating system fallback theme (`"light"` or `"dark"`). |
 | `summary` | `object` | Summary statistics from `metrics.json`. |
+| `node_states` | `array` | Per-sequence semantic classification (`id`, `color`, `category`, `severity`, `max_pairwise_identity`). |
+| `nodes_3d` | `array` | Deterministic 3D spring-embedded homology coordinates (`x`, `y`, `z`, `color`, `label`, `length`). |
+| `validation_records` | `array` | Empirical workspace validation guards (`ALIGNMENT_PARITY`, `INVARIANT_SITES`, `FEATURE_PROJECTION`, `SOURCE_PROVENANCE`, `HOST_THEME_FALLBACK`). |
+| `input_profiles` | `array` | Unaligned input sequence lengths, gap insertions, GRAVY hydropathy, and biochemical class percentages. |
 | `sequences` | `array` | Ordered array of aligned sequence objects. |
-| `columns` | `array` | Per-column entropy, conservation, consensus, and residue distribution objects. |
-| `identity_matrices` | `object` | `global`, `coverage`, `overlap`, and optional `external_pim` $N \times N$ matrices plus `pairwise_details`. |
+| `columns` | `array` | Compact per-column tuples (`[index, position, shannon_entropy, conservation_score, gap_rate, consensus_aa, modal_aa, modal_frequency, is_invariant, aa_counts]`) normalized on load. |
+| `identity_matrices` | `object` | `global`, `coverage`, `overlap`, and `external_pim` $N \times N$ matrices plus `pairwise_details`. |
 | `features` | `object` | Reference coordinate mappings and per-sequence residue projections. |
-| `phylotree` | `object` | Raw Newick string (`newick`) and parsed hierarchical tree structure (`root`, `leaves`, `max_depth`). |
-| `color_palettes` | `object` | Biochemical color scheme dictionaries (`ClustalX`, `Zappo`, `Taylor`, `Hydrophobicity`, `Monochromatic`). |
+| `phylotree` | `object` | Raw Newick string (`newick`) and parsed hierarchical tree layout (`layout`). |
+| `color_palettes` | `object` | Biochemical color scheme dictionaries (`Semantic`, `ClustalX`, `Zappo`, `Taylor`, `Hydrophobicity`, `Monochromatic`). |
+| `kyte_doolittle` | `object` | Kyte-Doolittle hydropathy score lookup table per amino acid. |
 | `citations` | `array` | Mandatory academic citations (Sievers et al. 2011; Madeira et al. 2024; Goujon et al. 2010). |
 | `disclaimer` | `string` | Scientific AS-IS disclaimer text. |

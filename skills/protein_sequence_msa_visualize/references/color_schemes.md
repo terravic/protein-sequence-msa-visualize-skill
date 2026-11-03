@@ -4,9 +4,24 @@ This document specifies the hex color codes and physicochemical groupings implem
 
 ---
 
-## 1. ClustalX Palette (Default)
+## 1. Semantic Biochemical Palette (Default)
 
-The ClustalX color scheme groups amino acids by side-chain physicochemical properties.
+Maps side-chain physicochemical classes onto the five semantic data visualization tokens defined in `DESIGN.md` Section 5.
+
+| Group | Amino Acids (1-Letter Codes) | Hex Color | Semantic Token |
+| :--- | :--- | :--- | :--- |
+| **Hydrophobic / Aromatic** | `A`, `I`, `L`, `M`, `F`, `W`, `V`, `Y` | `#0D9488` | Vibrant Teal |
+| **Polar / Uncharged** | `N`, `Q`, `S`, `T` | `#059669` | Functional Emerald |
+| **Basic (Positively Charged)** | `K`, `R`, `H` | `#4F46E5` | Vivid Indigo |
+| **Acidic (Negatively Charged)** | `D`, `E` | `#E11D48` | Deep Rose |
+| **Conformationally Special** | `C`, `G`, `P` | `#D97706` | Energetic Amber |
+| **Gap / Unknown** | `-`, `.`, `X` | `#787774` | Muted Neutral |
+
+---
+
+## 2. ClustalX Palette
+
+Groups amino acids by classical ClustalX side-chain physicochemical classes.
 
 | Group | Amino Acids (1-Letter Codes) | Hex Color | Visual Hue |
 | :--- | :--- | :--- | :--- |
@@ -16,30 +31,29 @@ The ClustalX color scheme groups amino acids by side-chain physicochemical prope
 | **Basic (Positively Charged)** | `K`, `R` | `#D62728` | Red |
 | **Cysteine / Proline** | `C`, `P` | `#FF7F0E` | Orange |
 | **Aromatic / Histidine / Tyrosine** | `H`, `Y` | `#17BECF` | Cyan |
-| **Gap / Unknown** | `-`, `.`, `X` | `#94A3B8` | Slate Gray |
+| **Gap / Unknown** | `-`, `.`, `X` | `#787774` | Muted Gray |
 
 ---
 
-## 2. Zappo Palette
+## 3. Zappo Palette
 
-The Zappo scheme highlights physicochemical classes with high-contrast colors for rapid secondary and domain inspection.
+Highlights physicochemical classes for secondary structure and domain inspection.
 
 | Group | Amino Acids (1-Letter Codes) | Hex Color | Visual Hue |
 | :--- | :--- | :--- | :--- |
-| **Aliphatic / Hydrophobic** | `I`, `L`, `V`, `A`, `M` | `#FFA07A` | Light Salmon |
-| **Aromatic** | `F`, `W`, `Y` | `#FFA07A` | Light Salmon |
-| **Positively Charged (Basic)** | `K`, `R`, `H` | `#0000FF` | Blue |
-| **Negatively Charged (Acidic)** | `D`, `E` | `#FF0000` | Red |
-| **Hydrophilic / Polar** | `S`, `T`, `N`, `Q` | `#00FF00` | Green |
-| **Conformationally Special** | `P`, `G` | `#FF00FF` | Magenta |
-| **Cysteine (Disulfide Capable)** | `C` | `#FFFF00` | Yellow |
-| **Gap / Unknown** | `-`, `.`, `X` | `#94A3B8` | Slate Gray |
+| **Aliphatic / Aromatic** | `I`, `L`, `V`, `A`, `M`, `F`, `W`, `Y` | `#FFA07A` | Light Salmon |
+| **Positively Charged (Basic)** | `K`, `R`, `H` | `#4F46E5` | Vivid Indigo |
+| **Negatively Charged (Acidic)** | `D`, `E` | `#E11D48` | Deep Rose |
+| **Hydrophilic / Polar** | `S`, `T`, `N`, `Q` | `#059669` | Functional Emerald |
+| **Conformationally Special** | `P`, `G` | `#D97706` | Energetic Amber |
+| **Cysteine (Disulfide Capable)** | `C` | `#0D9488` | Vibrant Teal |
+| **Gap / Unknown** | `-`, `.`, `X` | `#787774` | Muted Gray |
 
 ---
 
-## 3. Taylor Palette
+## 4. Taylor Palette
 
-The Taylor (1997) color scheme assigns a unique, continuous rainbow hue to each of the 20 standard amino acids ordered by steric and hydrophobic similarity.
+Assigns a distinct hue to each of the 20 standard amino acids ordered by steric and hydrophobic similarity (Taylor, 1997).
 
 | Amino Acid | Name | Hex Color |
 | :--- | :--- | :--- |
@@ -63,34 +77,40 @@ The Taylor (1997) color scheme assigns a unique, continuous rainbow hue to each 
 | `W` | Tryptophan | `#00CCFF` |
 | `Y` | Tyrosine | `#00FFCC` |
 | `V` | Valine | `#99FF00` |
-| `-` | Gap | `#94A3B8` |
+| `-` | Gap | `#787774` |
 
 ---
 
-## 4. Kyte-Doolittle Hydrophobicity Scale
+## 5. Kyte-Doolittle Hydrophobicity Scale
 
-Maps each residue along a continuous Blue (hydrophilic, score -4.5) to Red (hydrophobic, score +4.5) gradient based on the Kyte and Doolittle (1982) hydropathy index.
+Maps each residue along a hydrophilic (Vivid Indigo, score `-4.5`) to hydrophobic (Deep Rose, score `+4.5`) gradient based on the Kyte and Doolittle (1982) hydropathy index.
 
 | Amino Acid | Hydropathy Index | Hex Color | Polarity Regime |
 | :--- | :--- | :--- | :--- |
-| `I` | `+4.5` | `#D7191C` | Strongly Hydrophobic |
-| `V` | `+4.2` | `#DC2B24` | Strongly Hydrophobic |
-| `L` | `+3.8` | `#E3432F` | Strongly Hydrophobic |
-| `F` | `+2.8` | `#EF7546` | Moderately Hydrophobic |
-| `C` | `+2.5` | `#F48850` | Moderately Hydrophobic |
-| `M` | `+1.9` | `#F9AA60` | Weakly Hydrophobic |
-| `A` | `+1.8` | `#FBB265` | Weakly Hydrophobic |
-| `G` | `-0.4` | `#E6F598` | Neutral |
-| `T` | `-0.7` | `#D5SR9E` / `#D1EC9C` | Neutral / Weakly Polar |
-| `S` | `-0.8` | `#C7E89E` | Neutral / Weakly Polar |
-| `W` | `-0.9` | `#BBE3A1` | Neutral / Weakly Polar |
-| `Y` | `-1.3` | `#99D5A4` | Weakly Hydrophilic |
-| `P` | `-1.6` | `#80C7A5` | Weakly Hydrophilic |
-| `H` | `-3.2` | `#4393C3` | Moderately Hydrophilic |
-| `E` | `-3.5` | `#3682BA` | Strongly Hydrophilic |
-| `Q` | `-3.5` | `#3682BA` | Strongly Hydrophilic |
-| `D` | `-3.5` | `#3682BA` | Strongly Hydrophilic |
-| `N` | `-3.5` | `#3682BA` | Strongly Hydrophilic |
-| `K` | `-3.9` | `#2B6CB0` | Strongly Hydrophilic |
-| `R` | `-4.5` | `#1E4E8C` | Strongly Hydrophilic |
-| `-` | `0.0` | `#94A3B8` | Gap |
+| `I` | `+4.5` | `#E11D48` | Strongly Hydrophobic |
+| `V` | `+4.2` | `#D9465F` | Strongly Hydrophobic |
+| `L` | `+3.8` | `#D97706` | Strongly Hydrophobic |
+| `F` | `+2.8` | `#DF8B16` | Moderately Hydrophobic |
+| `C` | `+2.5` | `#E59F26` | Moderately Hydrophobic |
+| `M` | `+1.9` | `#059669` | Weakly Hydrophobic |
+| `A` | `+1.8` | `#0D9488` | Weakly Hydrophobic |
+| `G` | `-0.4` | `#149E92` | Neutral |
+| `T` | `-0.7` | `#2587A8` | Neutral / Weakly Polar |
+| `S` | `-0.8` | `#3375BE` | Neutral / Weakly Polar |
+| `W` | `-0.9` | `#3D67CD` | Neutral / Weakly Polar |
+| `Y` | `-1.3` | `#455ADA` | Weakly Hydrophilic |
+| `P` | `-1.6` | `#4A50E1` | Weakly Hydrophilic |
+| `H` | `-3.2` | `#4F46E5` | Moderately Hydrophilic |
+| `E` | `-3.5` | `#4F46E5` | Strongly Hydrophilic |
+| `Q` | `-3.5` | `#4F46E5` | Strongly Hydrophilic |
+| `D` | `-3.5` | `#4F46E5` | Strongly Hydrophilic |
+| `N` | `-3.5` | `#4F46E5` | Strongly Hydrophilic |
+| `K` | `-3.9` | `#4338CA` | Strongly Hydrophilic |
+| `R` | `-4.5` | `#3730A3` | Strongly Hydrophilic |
+| `-` | `0.0` | `#787774` | Gap |
+
+---
+
+## 6. Monochromatic Palette
+
+Renders standard amino acids in `#787774` and gap/ambiguous characters in `#9A9895` so active-site or motif highlights stand out without residue background hue competition.

@@ -25,6 +25,7 @@ import argparse
 import html
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
@@ -381,7 +382,7 @@ def generate_alignment_component_html() -> str:
 
   <div id="column-inspector-drawer" class="pane-substrip">
     <div class="inspector-header">
-      <span id="inspector-title" class="inspector-title">Column Telemetry Inspector — Select any alignment column or conservation bar</span>
+      <span id="inspector-title" class="inspector-title">Column Telemetry Inspector - Select any alignment column or conservation bar</span>
       <span id="inspector-badge" class="state-token state-nominal">READY</span>
     </div>
     <div id="inspector-body" class="inspector-body">
@@ -423,7 +424,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if not args.metrics.is_file():
-        logger.error("Metrics JSON file not found: %s", args.metrics)
+        logger.error("Metrics JSON file not found: %s", args.metrics.name)
         return 1
 
     metrics_data = json.loads(args.metrics.read_text(encoding="utf-8"))
@@ -439,7 +440,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         html_fragment = generate_alignment_component_html()
         args.output.write_text(html_fragment + "\n", encoding="utf-8")
 
-    logger.info("Wrote alignment visualization artifact to %s", args.output)
+    try:
+        rel_out = os.path.relpath(args.output, Path.cwd())
+    except ValueError:
+        rel_out = args.output.name
+    logger.info("Wrote alignment visualization artifact to %s", rel_out)
     return 0
 
 

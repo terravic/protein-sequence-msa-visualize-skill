@@ -25,6 +25,7 @@ import argparse
 import html
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import sys
@@ -343,7 +344,7 @@ def generate_matrix_and_tree_component_html(tree_svg: str) -> str:
     <div class="pane-header">
       <div class="pane-heading-group">
         <h2 class="pane-title">Pairwise Identity Matrix</h2>
-        <p class="pane-subtitle">Symmetric N&times;N homology heatmap across four sequence identity definitions</p>
+        <p class="pane-subtitle">Symmetric N x N homology heatmap across four sequence identity definitions</p>
       </div>
       <div class="toolbar-controls">
         <label class="control-label" for="pim-metric-select">Denominator
@@ -430,7 +431,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if not args.tree.is_file():
-        logger.error("Newick tree file not found: %s", args.tree)
+        logger.error("Newick tree file not found: %s", args.tree.name)
         return 1
 
     newick_str = args.tree.read_text(encoding="utf-8")
@@ -443,7 +444,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         html_content = generate_matrix_and_tree_component_html(tree_svg)
         args.output.write_text(html_content + "\n", encoding="utf-8")
 
-    logger.info("Saved matrix/tree visualization to %s", args.output)
+    try:
+        rel_out = os.path.relpath(args.output, Path.cwd())
+    except ValueError:
+        rel_out = args.output.name
+    logger.info("Saved matrix/tree visualization to %s", rel_out)
     return 0
 
 
