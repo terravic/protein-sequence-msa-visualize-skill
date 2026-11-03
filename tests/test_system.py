@@ -83,20 +83,55 @@ def test_root_dashboard_and_ui_requirements() -> None:
     assert root_dashboard.is_file() and root_dashboard.stat().st_size > 0
     html_content = root_dashboard.read_text(encoding="utf-8")
 
-    btn_match = re.search(
-        r'<button[^>]*id="toggle-theme-btn"[^>]*>(.*?)</button>',
-        html_content,
-        flags=re.DOTALL,
-    )
-    assert btn_match is not None, "Missing #toggle-theme-btn in dashboard.html"
-    btn_inner = btn_match.group(1)
-    assert "theme-icon-moon" in btn_inner
-    assert "theme-icon-sun" in btn_inner
-    stripped_text = re.sub(r"<[^>]+>", "", btn_inner).strip()
-    assert stripped_text == ""
+    # Verify DESIGN.md Section 3 Three-Icon Theme Selector (textless SVG buttons)
+    expected_theme_buttons = [
+        ("theme-btn-light", "Light Theme", "light"),
+        ("theme-btn-dark", "Dark Theme", "dark"),
+        ("theme-btn-system", "System Theme", "system"),
+    ]
+    for btn_id, label, mode in expected_theme_buttons:
+        btn_match = re.search(
+            rf'<button[^>]*id="{btn_id}"[^>]*>(.*?)</button>',
+            html_content,
+            flags=re.DOTALL,
+        )
+        assert btn_match is not None, f"Missing #{btn_id} in dashboard.html"
+        tag_open = btn_match.group(0).split(">", 1)[0]
+        assert f'title="{label}"' in tag_open
+        assert f'aria-label="{label}"' in tag_open
+        assert f'data-theme-mode="{mode}"' in tag_open
+        btn_inner = btn_match.group(1)
+        assert "<svg" in btn_inner
+        stripped_text = re.sub(r"<[^>]+>", "", btn_inner).strip()
+        assert stripped_text == "", f"Theme button #{btn_id} must be icon-only"
 
+    # Verify DESIGN.md Section 3 Light & Dark exact color tokens
+    for hex_token in (
+        "#FAFAF9",
+        "#FFFFFF",
+        "#E7E5E4",
+        "#1C1917",
+        "#787774",
+        "#0D0E11",
+        "#16171D",
+        "#292A30",
+        "#ECE8E2",
+        "#9A9895",
+    ):
+        assert hex_token in html_content, f"Missing DESIGN.md theme token {hex_token}"
+
+    # Verify DESIGN.md Section 5 semantic data visualization palette
+    for viz_hex in ("#0D9488", "#D97706", "#4F46E5", "#059669", "#E11D48"):
+        assert viz_hex in html_content, f"Missing DESIGN.md viz color {viz_hex}"
+
+    # Verify DESIGN.md Typography & Component Hierarchy
+    assert "DM Sans" in html_content
+    assert "Instrument Serif" in html_content
+    assert "IBM Plex Mono" in html_content
     assert 'id="input-data-profile-section"' in html_content
     assert 'id="homology-3d-viewport"' in html_content
+    assert "Structural Data Diagram" in html_content
+    assert "Interactive Relationship Node Map" in html_content
     assert "3D Sequence Homology Network" in html_content
     assert "3D Conservation Landscape" in html_content
 

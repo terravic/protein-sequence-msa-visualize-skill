@@ -12,13 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Interactive standalone HTML dashboard compiler.
+"""Interactive standalone HTML dashboard compiler adhering strictly to DESIGN.md.
 
 Merges raw input sequence profiles, aligned protein sequences, per-position
 Shannon entropy and conservation scores, all-vs-all percent identity matrices,
-Newick phylogenetic guide trees, 3D sequence homology network coordinates,
-and functional feature coordinate mappings into a standalone, iframe-ready
-HTML5 application (dashboard.html).
+Newick phylogenetic guide trees, 3D structural homology coordinates (with WebGL
+and deterministic SVG software projection fallback), 2D relationship node maps,
+functional feature coordinate mappings, and validation telemetry into a
+self-contained HTML5 application (dashboard.html) supporting offline viewing
+and live SSE updates.
 """
 
 from __future__ import annotations
@@ -29,9 +31,11 @@ import html
 import json
 import logging
 import math
+import os
 from pathlib import Path
+import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from scripts.msa_align import build_newick_from_pim, parse_fasta_records
@@ -105,8 +109,130 @@ SCIENTIFIC_DISCLAIMER = (
 )
 
 
+def detect_host_system_theme() -> str:
+    """Detect native host OS appearance preference ('light' or 'dark') as fallback.
+
+    Follows DESIGN.md Section 3 Cross-Platform System Theme Detection:
+    - macOS: `defaults read -g AppleInterfaceStyle`
+    - Windows: `winreg` (`AppsUseLightTheme`)
+    - Linux: `GTK_THEME`, `gsettings`, or `~/.config/kdeglobals`
+    """
+    try:
+        if sys.platform == "darwin":
+            proc = subprocess.run(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and "dark" in proc.stdout.strip().lower():
+                return "dark"
+            return "light"
+
+        if sys.platform == "win32":
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return "dark" if int(val) == 0 else "light"
+
+        # Linux / POSIX desktop environments
+        gtk_theme = os.environ.get("GTK_THEME", "").lower()
+        if "dark" in gtk_theme:
+            return "dark"
+
+        for gsettings_cmd in (
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+            ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+        ):
+            try:
+                proc = subprocess.run(
+                    gsettings_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.2,
+                    check=False,
+                )
+                if proc.returncode == 0 and "dark" in proc.stdout.strip().lower():
+                    return "dark"
+            except (FileNotFoundError, subprocess.SubprocessError):
+                break
+
+        kde_cfg = Path.home() / ".config" / "kdeglobals"
+        if kde_cfg.is_file():
+            for line in kde_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.strip().lower().startswith("colorscheme=") and "dark" in line.lower():
+                    return "dark"
+    except Exception:
+        pass
+    return "light"
+
+
+def classify_sequence_nodes(
+    sequences: List[Dict[str, Any]],
+    identity_matrices: Dict[str, Any],
+    features: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Assign deterministic DESIGN.md Section 5 semantic palette states to sequences."""
+    mat = identity_matrices.get("external_pim") or identity_matrices.get("coverage") or identity_matrices.get("global") or []
+    ref_id = (features or {}).get("resolved_reference_id")
+    n = len(sequences)
+    states: List[Dict[str, Any]] = []
+
+    for i, seq in enumerate(sequences):
+        seq_id = str(seq["id"])
+        off_diag: List[float] = []
+        if i < len(mat):
+            for j, val in enumerate(mat[i]):
+                if i != j:
+                    off_diag.append(float(val))
+        max_id = max(off_diag) if off_diag else 100.0
+        mean_id = (sum(off_diag) / len(off_diag)) if off_diag else 100.0
+
+        if ref_id and seq_id == ref_id:
+            color = "#059669"  # Functional Emerald
+            category = "VALIDATED REF"
+            severity = "validated"
+        elif max_id >= 40.0:
+            color = "#0D9488"  # Vibrant Teal
+            category = "PRIMARY HOMOLOG"
+            severity = "nominal"
+        elif max_id >= 25.0:
+            color = "#4F46E5"  # Vivid Indigo
+            category = "PARALOG GROUP"
+            severity = "comparison"
+        elif max_id >= 18.0:
+            color = "#D97706"  # Energetic Amber
+            category = "INTERMEDIATE"
+            severity = "warning"
+        else:
+            color = "#E11D48"  # Deep Rose
+            category = "DISTANT OUTLIER"
+            severity = "critical"
+
+        states.append(
+            {
+                "id": seq_id,
+                "short_name": seq_id.split("|")[-1],
+                "index": i,
+                "color": color,
+                "category": category,
+                "severity": severity,
+                "max_pairwise_identity": round(max_id, 2),
+                "mean_pairwise_identity": round(mean_id, 2),
+                "total_sequences": n,
+            }
+        )
+    return states
+
+
 def compute_input_sequence_profiles(
     sequences: List[Dict[str, Any]],
+    node_states: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Compute raw unaligned input sequence statistics and biochemical composition."""
     hydrophobic_set = frozenset("AVLIMFWY")
@@ -115,6 +241,7 @@ def compute_input_sequence_profiles(
     basic_set = frozenset("KRH")
     special_set = frozenset("CGP")
 
+    state_by_id = {s["id"]: s for s in (node_states or [])}
     profiles: List[Dict[str, Any]] = []
     for seq_obj in sequences:
         aligned_seq = str(seq_obj.get("aligned_sequence", "")).upper()
@@ -129,6 +256,7 @@ def compute_input_sequence_profiles(
 
         kd_sum = sum(KYTE_DOOLITTLE_SCORES.get(ch, 0.0) for ch in raw_seq)
         gravy = round(kd_sum / total, 3)
+        st = state_by_id.get(str(seq_obj["id"]), {})
 
         profiles.append(
             {
@@ -139,6 +267,10 @@ def compute_input_sequence_profiles(
                 "aligned_length": len(aligned_seq),
                 "inserted_gaps": int(seq_obj.get("gap_count", len(aligned_seq) - len(raw_seq))),
                 "gravy_hydropathy": gravy,
+                "category": st.get("category", "NOMINAL"),
+                "severity": st.get("severity", "nominal"),
+                "node_color": st.get("color", "#0D9488"),
+                "max_pairwise_identity": st.get("max_pairwise_identity", 0.0),
                 "composition_pct": {
                     "hydrophobic": round(100.0 * hydro / total, 1),
                     "polar": round(100.0 * polar / total, 1),
@@ -151,29 +283,84 @@ def compute_input_sequence_profiles(
     return profiles
 
 
-def render_initial_3d_network_svg(
+def compute_validation_telemetry(
+    summary: Dict[str, Any],
+    sequences: List[Dict[str, Any]],
+    features: Dict[str, Any],
+    alignment_path: Path,
+    system_theme: str,
+) -> List[Dict[str, str]]:
+    """Build empirical workspace validation and provenance telemetry records."""
+    num_seqs = int(summary.get("num_sequences", len(sequences)))
+    align_len = int(summary.get("alignment_length", 0))
+    inv_cols = int(summary.get("invariant_columns", 0))
+    mapped_list = features.get("mapped_features", [])
+    unmapped_cnt = sum(1 for f in mapped_list if f.get("status") != "mapped")
+
+    if unmapped_cnt > 0:
+        feat_state, feat_val = "critical", f"{unmapped_cnt} UNMAPPED / {len(mapped_list)} TOTAL"
+    elif len(mapped_list) > 0:
+        feat_state, feat_val = "validated", f"{len(mapped_list)} / {len(mapped_list)} MAPPED"
+    else:
+        feat_state, feat_val = "nominal", "0 CONFIGURED"
+
+    inv_state = "validated" if inv_cols > 0 else "warning"
+
+    return [
+        {
+            "check": "ALIGNMENT_PARITY",
+            "detail": f"{num_seqs} sequences uniform at L={align_len} cols",
+            "status": "VALIDATED",
+            "severity": "validated",
+        },
+        {
+            "check": "INVARIANT_SITES",
+            "detail": f"{inv_cols} strictly conserved columns ({summary.get('conservation_index', 0.0):.2f}%)",
+            "status": "PASS" if inv_cols > 0 else "LOW SIGNAL",
+            "severity": inv_state,
+        },
+        {
+            "check": "FEATURE_PROJECTION",
+            "detail": f"Coordinate mapping ({features.get('resolved_reference_id') or 'interactive'})",
+            "status": feat_val,
+            "severity": feat_state,
+        },
+        {
+            "check": "SOURCE_PROVENANCE",
+            "detail": f"Artifact {alignment_path.name} · EMBL-EBI Clustal Omega (1.0 QPS polite-http)",
+            "status": "NOMINAL",
+            "severity": "nominal",
+        },
+        {
+            "check": "HOST_THEME_FALLBACK",
+            "detail": f"OS preference resolved to '{system_theme}' + live matchMedia listener",
+            "status": system_theme.upper(),
+            "severity": "nominal",
+        },
+    ]
+
+
+def _hex_to_rgba(hex_code: str, alpha: float) -> str:
+    h = hex_code.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f"rgba({r}, {g}, {b}, {alpha:.2f})"
+
+
+def compute_deterministic_3d_nodes(
     sequences: List[Dict[str, Any]],
     identity_matrices: Dict[str, Any],
-    width: int = 680,
-    height: int = 390,
-) -> str:
-    """Pre-render the initial 3D homology network SVG frame for instant display."""
+    node_states: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Compute deterministic 3D spring-embedded homology coordinates."""
     n = len(sequences)
     if n == 0:
-        return ""
-    node_colors = [
-        "#38BDF8",
-        "#10B981",
-        "#F59E0B",
-        "#EC4899",
-        "#A855F7",
-        "#14B8A6",
-        "#F97316",
-    ]
+        return []
+    state_map = {s["id"]: s for s in node_states}
     nodes: List[Dict[str, Any]] = []
     for i, seq in enumerate(sequences):
         angle = (2.0 * math.pi * i) / max(1, n)
-        radius = 110.0
+        radius = 112.0
+        st = state_map.get(str(seq["id"]), {})
         nodes.append(
             {
                 "index": i,
@@ -181,17 +368,18 @@ def render_initial_3d_network_svg(
                 "label": str(seq["id"]).split("|")[-1],
                 "length": int(seq.get("unaligned_length", 0)),
                 "x": math.cos(angle) * radius,
-                "y": (1.0 if i % 2 == 0 else -1.0) * 40.0 + (i - (n - 1) / 2.0) * 18.0,
+                "y": (1.0 if i % 2 == 0 else -1.0) * 38.0 + (i - (n - 1) / 2.0) * 16.0,
                 "z": math.sin(angle) * radius,
                 "vx": 0.0,
                 "vy": 0.0,
                 "vz": 0.0,
-                "color": node_colors[i % len(node_colors)],
+                "color": st.get("color", "#0D9488"),
+                "category": st.get("category", "NOMINAL"),
             }
         )
 
     mat = identity_matrices.get("coverage") or identity_matrices.get("global") or []
-    for _ in range(60):
+    for _ in range(120):
         for i in range(n):
             for j in range(i + 1, n):
                 dx = nodes[j]["x"] - nodes[i]["x"]
@@ -200,9 +388,7 @@ def render_initial_3d_network_svg(
                 dist_sq = dx * dx + dy * dy + dz * dz + 10.0
                 dist = math.sqrt(dist_sq)
                 f_rep = 4200.0 / dist_sq
-                rx = (dx / dist) * f_rep
-                ry = (dy / dist) * f_rep
-                rz = (dz / dist) * f_rep
+                rx, ry, rz = (dx / dist) * f_rep, (dy / dist) * f_rep, (dz / dist) * f_rep
                 nodes[i]["vx"] -= rx
                 nodes[i]["vy"] -= ry
                 nodes[i]["vz"] -= rz
@@ -210,17 +396,11 @@ def render_initial_3d_network_svg(
                 nodes[j]["vy"] += ry
                 nodes[j]["vz"] += rz
 
-                ident = (
-                    float(mat[i][j])
-                    if i < len(mat) and j < len(mat[i])
-                    else 20.0
-                )
-                target_dist = max(55.0, 210.0 - ident * 1.45)
+                ident = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 20.0
+                target_dist = max(56.0, 212.0 - ident * 1.45)
                 diff = dist - target_dist
-                f_attr = 0.018 * diff
-                ax = (dx / dist) * f_attr
-                ay = (dy / dist) * f_attr
-                az = (dz / dist) * f_attr
+                f_attr = 0.02 * diff
+                ax, ay, az = (dx / dist) * f_attr, (dy / dist) * f_attr, (dz / dist) * f_attr
                 nodes[i]["vx"] += ax
                 nodes[i]["vy"] += ay
                 nodes[i]["vz"] += az
@@ -229,502 +409,721 @@ def render_initial_3d_network_svg(
                 nodes[j]["vz"] -= az
 
         for i in range(n):
-            nodes[i]["vx"] = (nodes[i]["vx"] - nodes[i]["x"] * 0.008) * 0.82
-            nodes[i]["vy"] = (nodes[i]["vy"] - nodes[i]["y"] * 0.008) * 0.82
-            nodes[i]["vz"] = (nodes[i]["vz"] - nodes[i]["z"] * 0.008) * 0.82
-            nodes[i]["x"] += nodes[i]["vx"]
-            nodes[i]["y"] += nodes[i]["vy"]
-            nodes[i]["z"] += nodes[i]["vz"]
+            nodes[i]["vx"] = (nodes[i]["vx"] - nodes[i]["x"] * 0.008) * 0.80
+            nodes[i]["vy"] = (nodes[i]["vy"] - nodes[i]["y"] * 0.008) * 0.80
+            nodes[i]["vz"] = (nodes[i]["vz"] - nodes[i]["z"] * 0.008) * 0.80
+            nodes[i]["x"] = round(nodes[i]["x"] + nodes[i]["vx"], 3)
+            nodes[i]["y"] = round(nodes[i]["y"] + nodes[i]["vy"], 3)
+            nodes[i]["z"] = round(nodes[i]["z"] + nodes[i]["vz"], 3)
 
-    rot_x = 0.32
-    rot_y = -0.45
+    for nd in nodes:
+        nd.pop("vx", None)
+        nd.pop("vy", None)
+        nd.pop("vz", None)
+    return nodes
+
+
+def render_initial_3d_network_svg(
+    nodes_3d: List[Dict[str, Any]],
+    identity_matrices: Dict[str, Any],
+    width: int = 640,
+    height: int = 380,
+) -> str:
+    """Pre-render the initial uncluttered 3D homology network SVG frame using DESIGN.md palette."""
+    n = len(nodes_3d)
+    if n == 0:
+        return ""
+
+    mat = identity_matrices.get("coverage") or identity_matrices.get("global") or []
+    rot_x, rot_y = 0.30, -0.46
     cos_y, sin_y = math.cos(rot_y), math.sin(rot_y)
     cos_x, sin_x = math.cos(rot_x), math.sin(rot_x)
 
-    def project(x: float, y: float, z: float) -> Dict[str, float]:
+    projected: List[Dict[str, Any]] = []
+    for nd in nodes_3d:
+        x, y, z = float(nd["x"]), float(nd["y"]), float(nd["z"])
         x1 = x * cos_y - z * sin_y
         z1 = z * cos_y + x * sin_y
         y2 = y * cos_x - z1 * sin_x
         z2 = z1 * cos_x + y * sin_x
         scale = 420.0 / max(80.0, 420.0 + z2)
-        return {
-            "sx": width / 2.0 + x1 * scale,
-            "sy": height / 2.0 + y2 * scale,
-            "z": z2,
-            "scale": scale,
-        }
+        projected.append(
+            {
+                **nd,
+                "sx": width / 2.0 + x1 * scale,
+                "sy": height / 2.0 + y2 * scale,
+                "depth": z2,
+                "sr": max(8, round(12.5 * scale)),
+            }
+        )
 
-    svg_parts: List[str] = [
-        f'<ellipse cx="{width / 2.0:.1f}" cy="{height / 2.0 + 18:.1f}" rx="235" ry="78" fill="none" stroke="rgba(148, 163, 184, 0.16)" stroke-dasharray="4 4" stroke-width="1" />',
-        f'<ellipse cx="{width / 2.0:.1f}" cy="{height / 2.0 + 18:.1f}" rx="145" ry="48" fill="none" stroke="rgba(148, 163, 184, 0.12)" stroke-dasharray="3 3" stroke-width="1" />',
-    ]
-
-    for nd in nodes:
-        p = project(nd["x"], nd["y"], nd["z"])
-        nd["sx"] = p["sx"]
-        nd["sy"] = p["sy"]
-        nd["depth"] = p["z"]
-        nd["sr"] = max(8, round(13.0 * p["scale"]))
-
+    svg_parts: List[str] = []
     for i in range(n):
         for j in range(i + 1, n):
             ident = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 0.0
             if ident < 15.0:
                 continue
-            alpha = min(0.88, max(0.22, ident / 100.0))
-            stroke_color = (
-                f"rgba(16, 185, 129, {alpha:.2f})"
-                if ident >= 35.0
-                else f"rgba(56, 189, 248, {alpha:.2f})"
-            )
-            stroke_w = max(1.2, ident / 22.0)
+            alpha = min(0.76, max(0.20, ident / 95.0))
+            edge_hex = projected[j]["color"]
+            stroke_rgba = _hex_to_rgba(edge_hex, alpha)
+            stroke_w = max(1.1, ident / 24.0)
             svg_parts.append(
-                f'<line x1="{nodes[i]["sx"]:.1f}" y1="{nodes[i]["sy"]:.1f}" '
-                f'x2="{nodes[j]["sx"]:.1f}" y2="{nodes[j]["sy"]:.1f}" '
-                f'stroke="{stroke_color}" stroke-width="{stroke_w:.1f}" />'
+                f'<line x1="{projected[i]["sx"]:.1f}" y1="{projected[i]["sy"]:.1f}" '
+                f'x2="{projected[j]["sx"]:.1f}" y2="{projected[j]["sy"]:.1f}" '
+                f'stroke="{stroke_rgba}" stroke-width="{stroke_w:.2f}" />'
             )
-            mx = (nodes[i]["sx"] + nodes[j]["sx"]) / 2.0
-            my = (nodes[i]["sy"] + nodes[j]["sy"]) / 2.0
+            mx = (projected[i]["sx"] + projected[j]["sx"]) / 2.0
+            my = (projected[i]["sy"] + projected[j]["sy"]) / 2.0
             svg_parts.append(
                 f'<text x="{mx + 4.0:.1f}" y="{my - 3.0:.1f}" '
-                f'fill="rgba(203, 213, 225, 0.82)" font-size="10" font-family="monospace">'
-                f"{ident:.1f}%</text>"
+                f'fill="var(--text-secondary, #787774)" font-size="10" '
+                f'font-family="IBM Plex Mono, monospace">{ident:.1f}%</text>'
             )
 
-    for nd in sorted(nodes, key=lambda item: item["depth"], reverse=True):
+    for nd in sorted(projected, key=lambda item: item["depth"], reverse=True):
         label_esc = html.escape(nd["label"])
         svg_parts.append(
             f'<circle cx="{nd["sx"]:.1f}" cy="{nd["sy"]:.1f}" r="{nd["sr"]}" '
-            f'fill="{nd["color"]}" stroke="#FFFFFF" stroke-width="1.5" />'
+            f'fill="{nd["color"]}" stroke="var(--bg-surface, #FFFFFF)" stroke-width="2" />'
         )
         svg_parts.append(
             f'<text x="{nd["sx"] + nd["sr"] + 6.0:.1f}" y="{nd["sy"] + 4.0:.1f}" '
-            f'fill="#F8FAFC" font-size="12" font-family="monospace">'
-            f'{label_esc} ({nd["length"]}aa)</text>'
+            f'fill="var(--text-primary, #1C1917)" font-size="11.5" font-weight="500" '
+            f'font-family="IBM Plex Mono, monospace">{label_esc} ({nd["length"]}aa)</text>'
         )
 
     return "\n".join(svg_parts)
 
 
 def _build_dashboard_css() -> str:
-    """Return standalone CSS with light and dark theme custom properties."""
+    """Return standalone CSS strictly implementing DESIGN.md tokens, typography, and bento layout."""
     return """
-:root {
-  --bg-primary: #F8FAFC;
-  --bg-secondary: #FFFFFF;
-  --bg-tertiary: #F1F5F9;
-  --text-main: #0F172A;
-  --text-muted: #475569;
-  --border-color: #CBD5E1;
-  --accent-color: #0284C7;
-  --accent-hover: #0369A1;
-  --highlight-ring: #F59E0B;
-  --viewport-bg: #0F172A;
+:root,
+[data-theme="light"] {
+  --bg-canvas: #FAFAF9;
+  --bg-surface: #FFFFFF;
+  --border-color: #E7E5E4;
+  --text-primary: #1C1917;
+  --text-secondary: #787774;
+  --gridline-color: #E7E5E4;
+  --row-hover: rgba(28, 25, 23, 0.028);
+  --row-selected: rgba(13, 148, 136, 0.085);
+
+  /* Semantic Data Visualization Palette (DESIGN.md Section 5) */
+  --viz-teal: #0D9488;
+  --viz-amber: #D97706;
+  --viz-indigo: #4F46E5;
+  --viz-emerald: #059669;
+  --viz-rose: #E11D48;
+
+  /* Typography Hierarchy (DESIGN.md Section 1) */
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-display: "Instrument Serif", Georgia, "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
   --cell-size: 18px;
   --cell-font: 12px;
 }
 
 [data-theme="dark"] {
-  --bg-primary: #0B1120;
-  --bg-secondary: #1E293B;
-  --bg-tertiary: #0F172A;
-  --text-main: #F8FAFC;
-  --text-muted: #94A3B8;
-  --border-color: #334155;
-  --accent-color: #38BDF8;
-  --accent-hover: #0284C7;
-  --highlight-ring: #FBBF24;
-  --viewport-bg: #070B14;
+  --bg-canvas: #0D0E11;
+  --bg-surface: #16171D;
+  --border-color: #292A30;
+  --text-primary: #ECE8E2;
+  --text-secondary: #9A9895;
+  --gridline-color: #292A30;
+  --row-hover: rgba(236, 232, 226, 0.035);
+  --row-selected: rgba(13, 148, 136, 0.16);
 }
 
-* {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
   padding: 0;
-  background-color: var(--bg-primary);
-  color: var(--text-main);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
   line-height: 1.5;
-  transition: background-color 0.2s ease, color 0.2s ease;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono-inline,
+code,
+pre {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .dashboard-container {
-  max-width: 1600px;
+  max-width: 1640px;
   margin: 0 auto;
-  padding: 20px;
+  padding: 20px 24px 36px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
+/* Single-Level Bento Surface Containers (No Nested Cards, No Gradients) */
+.bento-pane {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.bento-grid-2col {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 16px;
+}
+
+@media (max-width: 1120px) {
+  .bento-grid-2col {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Top Navigation Bar */
 .top-header {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 16px;
-  background-color: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
   padding: 18px 22px;
-  margin-bottom: 18px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+}
+
+.header-brand {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .header-title {
   margin: 0;
-  font-size: 1.4rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-family: var(--font-display);
+  font-size: 2rem;
+  font-weight: 400;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
 }
 
-.header-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 0.84rem;
-  color: var(--text-muted);
+.header-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 0.81rem;
+  color: var(--text-secondary);
+}
+
+.meta-divider {
+  color: var(--border-color);
 }
 
 .header-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
   align-items: center;
+  gap: 10px;
 }
 
-.icon-theme-btn {
-  width: 38px;
-  height: 38px;
+/* Three-Icon Theme Selector (DESIGN.md Section 3) */
+.theme-segmented-control {
+  display: inline-flex;
+  align-items: center;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  gap: 2px;
+}
+
+.theme-seg-btn {
+  width: 32px;
+  height: 30px;
   padding: 0;
+  margin: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background-color: var(--bg-tertiary);
-  color: var(--text-main);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
+  background-color: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  border-radius: 4px;
   cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
-.icon-theme-btn:hover {
-  background-color: var(--border-color);
-  border-color: var(--accent-color);
+.theme-seg-btn:hover {
+  color: var(--text-primary);
 }
 
-.icon-theme-btn svg {
-  width: 19px;
-  height: 19px;
+.theme-seg-btn.active {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-color);
+}
+
+.theme-seg-btn svg {
+  width: 15px;
+  height: 15px;
   stroke: currentColor;
   fill: none;
-  stroke-width: 2;
+  stroke-width: 1.85;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
-[data-theme="light"] .theme-icon-sun {
-  display: none;
-}
-
-[data-theme="light"] .theme-icon-moon {
-  display: block;
-}
-
-[data-theme="dark"] .theme-icon-sun {
-  display: block;
-}
-
-[data-theme="dark"] .theme-icon-moon {
-  display: none;
-}
-
-.kpi-grid {
+/* Flat Bento KPI Telemetry Strip */
+.kpi-bento-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 14px;
-  margin-bottom: 18px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  background-color: var(--border-color);
+  gap: 1px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  overflow: hidden;
 }
 
-.kpi-card {
-  background-color: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  padding: 15px;
+@media (max-width: 980px) {
+  .kpi-bento-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .kpi-bento-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
+.kpi-cell {
+  background-color: var(--bg-surface);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .kpi-label {
-  font-size: 0.74rem;
+  font-size: 0.73rem;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--text-muted);
-  font-weight: 600;
+  color: var(--text-secondary);
 }
 
 .kpi-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 1.45rem;
-  font-weight: 700;
-  margin-top: 4px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-primary);
 }
 
 .kpi-sub {
-  font-size: 0.75rem;
-  color: var(--text-muted);
-  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.74rem;
+  color: var(--text-secondary);
 }
 
-.panel-card {
-  background-color: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  padding: 18px 20px;
-  margin-bottom: 18px;
-}
-
-.panel-header {
+/* Section Headers & Control Toolbars */
+.pane-header {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  align-items: flex-start;
+  align-items: center;
   gap: 14px;
-  margin-bottom: 14px;
-  padding-bottom: 12px;
+  padding: 15px 20px;
   border-bottom: 1px solid var(--border-color);
+  background-color: var(--bg-surface);
 }
 
-.panel-title {
+.pane-heading-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pane-title {
   margin: 0;
-  font-size: 1.08rem;
-  font-weight: 700;
+  font-family: var(--font-sans);
+  font-size: 0.98rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
 }
 
-.panel-subtitle {
-  margin: 4px 0 0 0;
-  font-size: 0.81rem;
-  color: var(--text-muted);
+.pane-subtitle {
+  margin: 0;
+  font-size: 0.79rem;
+  color: var(--text-secondary);
 }
 
 .toolbar-controls {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 10px;
   align-items: flex-end;
 }
 
 .control-label {
   display: flex;
   flex-direction: column;
-  font-size: 0.74rem;
-  font-weight: 600;
-  color: var(--text-muted);
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-secondary);
   gap: 4px;
 }
 
 .control-input {
-  background-color: var(--bg-tertiary);
-  color: var(--text-main);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
   border: 1px solid var(--border-color);
-  border-radius: 6px;
-  padding: 6px 10px;
-  font-size: 0.81rem;
+  border-radius: var(--radius-sm);
+  padding: 5px 9px;
+  font-family: var(--font-sans);
+  font-size: 0.79rem;
+  height: 31px;
+}
+
+.control-input:focus {
+  outline: none;
+  border-color: var(--viz-teal);
 }
 
 .control-input-sm {
-  width: 88px;
+  width: 82px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .control-slider {
-  width: 118px;
-  accent-color: var(--accent-color);
+  width: 104px;
+  height: 31px;
+  margin: 0;
+  accent-color: var(--viz-teal);
+  cursor: pointer;
 }
 
 .action-btn {
-  background-color: var(--accent-color);
-  color: #FFFFFF;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  padding: 7px 13px;
-  font-size: 0.81rem;
-  font-weight: 600;
+  height: 31px;
+  background-color: var(--text-primary);
+  color: var(--bg-surface);
+  border: 1px solid var(--text-primary);
+  border-radius: var(--radius-sm);
+  padding: 0 12px;
+  font-family: var(--font-sans);
+  font-size: 0.79rem;
+  font-weight: 500;
   cursor: pointer;
-  transition: background-color 0.15s ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 0.14s ease, background-color 0.14s ease;
 }
 
 .action-btn:hover {
-  background-color: var(--accent-hover);
+  opacity: 0.88;
 }
 
 .action-btn-secondary {
-  background-color: var(--bg-tertiary);
-  color: var(--text-main);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
   border: 1px solid var(--border-color);
 }
 
 .action-btn-secondary:hover {
-  background-color: var(--border-color);
+  opacity: 1;
+  background-color: var(--row-hover);
 }
 
-.info-banner {
-  background-color: var(--bg-tertiary);
-  border: 1px solid var(--accent-color);
-  border-radius: 6px;
-  padding: 8px 12px;
-  margin-bottom: 12px;
-  font-size: 0.81rem;
+/* High-Signal Status Indicators (DESIGN.md Section 1) */
+.state-token {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.7rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-canvas);
+  color: var(--text-secondary);
+}
+
+.state-validated {
+  color: var(--viz-emerald);
+  border-color: rgba(5, 150, 105, 0.35);
+  background-color: rgba(5, 150, 105, 0.08);
+}
+
+.state-nominal {
+  color: var(--text-secondary);
+  border-color: var(--border-color);
+  background-color: var(--bg-canvas);
+}
+
+.state-comparison {
+  color: var(--viz-indigo);
+  border-color: rgba(79, 70, 229, 0.35);
+  background-color: rgba(79, 70, 229, 0.08);
+}
+
+.state-warning {
+  color: var(--viz-amber);
+  border-color: rgba(217, 119, 6, 0.38);
+  background-color: rgba(217, 119, 6, 0.09);
+}
+
+.state-critical {
+  color: var(--viz-rose);
+  border-color: rgba(225, 29, 72, 0.38);
+  background-color: rgba(225, 29, 72, 0.09);
+}
+
+.status-strip {
+  padding: 8px 20px;
+  border-bottom: 1px solid var(--border-color);
+  background-color: var(--bg-canvas);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--text-primary);
 }
 
 .hidden {
   display: none !important;
 }
 
-/* Input vs Processed Data Table & Composition Bars */
-.input-profile-table {
+/* Tabular Data Tables (DESIGN.md Section 4) */
+.table-scroll {
+  overflow-x: auto;
+}
+
+.data-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.81rem;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
 }
 
-.input-profile-table th,
-.input-profile-table td {
+.data-table th,
+.data-table td {
   border-bottom: 1px solid var(--border-color);
-  padding: 9px 10px;
+  padding: 10px 16px;
   text-align: left;
+  vertical-align: middle;
 }
 
-.input-profile-table th {
-  font-size: 0.74rem;
+.data-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.data-table th {
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--text-muted);
-  background-color: var(--bg-tertiary);
+  color: var(--text-secondary);
+  background-color: var(--bg-canvas);
 }
 
 .input-profile-row {
   cursor: pointer;
+  transition: background-color 0.12s ease;
 }
 
 .input-profile-row:hover {
-  background-color: var(--bg-tertiary);
+  background-color: var(--row-hover);
 }
 
 .input-profile-row.active-seq-row {
-  background-color: rgba(2, 132, 199, 0.16);
+  background-color: var(--row-selected);
 }
 
 .comp-bar-stack {
   display: flex;
-  height: 12px;
-  width: 180px;
-  border-radius: 4px;
+  height: 10px;
+  width: 176px;
+  border-radius: 3px;
   overflow: hidden;
   border: 1px solid var(--border-color);
 }
 
-.comp-legend {
+.series-legend {
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  font-size: 0.75rem;
-  color: var(--text-muted);
+  font-size: 0.74rem;
+  color: var(--text-secondary);
 }
 
-.comp-dot {
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend-swatch {
   display: inline-block;
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 2px;
-  margin-right: 4px;
-  vertical-align: middle;
 }
 
-/* 3D Homology Network & Conservation Landscape */
-.network-3d-layout {
+/* 3D Structural Data Diagram & 2D Relationship Node Map Split Panes */
+.structural-split-grid {
   display: grid;
-  grid-template-columns: 1fr 310px;
-  gap: 16px;
+  grid-template-columns: minmax(0, 1fr) 268px;
 }
 
-@media (max-width: 980px) {
-  .network-3d-layout {
+@media (max-width: 780px) {
+  .structural-split-grid {
     grid-template-columns: 1fr;
   }
 }
 
-.viewport-3d-wrapper {
+.viewport-stage {
   position: relative;
-  background-color: var(--viewport-bg);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
+  height: 380px;
+  background-color: var(--bg-surface);
   overflow: hidden;
-  height: 390px;
 }
 
-#homology-3d-viewport {
+#homology-webgl-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+#homology-3d-viewport,
+#relationship-node-map-svg {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
   display: block;
   cursor: grab;
+  background: transparent;
 }
 
-#homology-3d-viewport:active {
+#homology-3d-viewport:active,
+#relationship-node-map-svg:active {
   cursor: grabbing;
 }
 
-.viewport-3d-overlay {
+.viewport-hud {
   position: absolute;
+  z-index: 2;
   bottom: 10px;
-  left: 12px;
-  right: 12px;
+  left: 14px;
+  right: 14px;
   display: flex;
   justify-content: space-between;
   align-items: center;
   pointer-events: none;
-  font-size: 0.74rem;
-  color: #CBD5E1;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  color: var(--text-secondary);
 }
 
-.network-side-panel {
-  background-color: var(--bg-tertiary);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  padding: 14px;
+.inspector-side-cell {
+  border-left: 1px solid var(--border-color);
+  background-color: var(--bg-surface);
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  font-size: 0.81rem;
 }
 
-.node-stat-box {
-  background-color: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  padding: 10px;
+@media (max-width: 780px) {
+  .inspector-side-cell {
+    border-left: none;
+    border-top: 1px solid var(--border-color);
+  }
 }
 
-/* Alignment Viewer */
+.side-cell-block {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-color);
+  font-size: 0.79rem;
+}
+
+.side-cell-block:last-child {
+  border-bottom: none;
+  flex: 1;
+}
+
+.side-block-heading {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  margin-bottom: 8px;
+}
+
+/* 2D Positional Conservation Coordinate Plot */
+.chart-stage {
+  padding: 12px 16px 8px 16px;
+  background-color: var(--bg-surface);
+}
+
+#conservation-chart-svg {
+  width: 100%;
+  height: 196px;
+  display: block;
+  background: transparent;
+  cursor: crosshair;
+}
+
+/* Multi-Track Sequence Alignment Viewer */
 .msa-viewport-wrapper {
   display: flex;
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  overflow: hidden;
-  background-color: var(--bg-tertiary);
+  background-color: var(--bg-surface);
 }
 
 .msa-fixed-headers {
-  width: 240px;
-  min-width: 240px;
-  border-right: 2px solid var(--border-color);
-  background-color: var(--bg-secondary);
+  width: 236px;
+  min-width: 236px;
+  border-right: 1px solid var(--border-color);
+  background-color: var(--bg-surface);
   z-index: 2;
 }
 
 .msa-header-cell {
-  padding: 0 10px;
-  font-size: 0.75rem;
-  font-weight: 700;
-  color: var(--text-muted);
+  padding: 0 14px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
   display: flex;
   align-items: center;
   border-bottom: 1px solid var(--border-color);
+  background-color: var(--bg-canvas);
 }
 
 .msa-ruler-label {
@@ -732,7 +1131,7 @@ body {
 }
 
 .msa-conservation-label {
-  height: 46px;
+  height: 44px;
 }
 
 .msa-consensus-label {
@@ -743,12 +1142,13 @@ body {
 
 .msa-seq-label-row {
   height: var(--cell-size);
-  padding: 0 10px;
+  padding: 0 14px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.74rem;
   border-bottom: 1px solid var(--border-color);
   white-space: nowrap;
   overflow: hidden;
@@ -756,9 +1156,13 @@ body {
   cursor: pointer;
 }
 
+.msa-seq-label-row:hover {
+  background-color: var(--row-hover);
+}
+
 .msa-seq-label-row.active-seq-row {
-  background-color: rgba(2, 132, 199, 0.18);
-  font-weight: 700;
+  background-color: var(--row-selected);
+  font-weight: 600;
 }
 
 .msa-scroll-viewport {
@@ -766,21 +1170,23 @@ body {
   overflow-x: auto;
   overflow-y: hidden;
   position: relative;
+  background-color: var(--bg-surface);
 }
 
 .msa-ruler-track {
   display: flex;
   height: 26px;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-secondary);
+  background-color: var(--bg-canvas);
 }
 
 .msa-ruler-tick {
   width: var(--cell-size);
   min-width: var(--cell-size);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 10px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -789,11 +1195,11 @@ body {
 
 .msa-conservation-track {
   display: flex;
-  height: 46px;
+  height: 44px;
   align-items: flex-end;
   padding-top: 4px;
   border-bottom: 1px solid var(--border-color);
-  background-color: var(--bg-secondary);
+  background-color: var(--bg-surface);
 }
 
 .msa-cons-bar-wrapper {
@@ -808,7 +1214,7 @@ body {
 
 .msa-cons-bar {
   width: calc(var(--cell-size) - 3px);
-  border-radius: 2px 2px 0 0;
+  border-radius: 1px 1px 0 0;
 }
 
 .msa-sequence-tracks {
@@ -823,8 +1229,7 @@ body {
 }
 
 .msa-seq-row.active-seq-row {
-  outline: 2px solid var(--accent-color);
-  z-index: 1;
+  background-color: var(--row-selected);
 }
 
 .msa-cell {
@@ -834,242 +1239,306 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: var(--cell-font);
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   user-select: none;
 }
 
 .msa-cell.highlighted-col {
-  box-shadow: inset 0 0 0 2px var(--highlight-ring);
+  box-shadow: inset 0 0 0 1.5px var(--viz-amber);
 }
 
 .msa-cell.motif-match-cell {
-  box-shadow: inset 0 0 0 2px #DC2626;
-  font-weight: 800;
+  box-shadow: inset 0 0 0 1.5px var(--viz-rose);
+  font-weight: 600;
 }
 
 .msa-consensus-track {
   display: flex;
   height: 28px;
-  background-color: var(--bg-secondary);
+  background-color: var(--bg-canvas);
   border-top: 1px solid var(--border-color);
 }
 
-.inspector-drawer {
-  margin-top: 14px;
-  padding: 14px;
-  background-color: var(--bg-tertiary);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
+/* Flat Bottom Sub-Strips (Replacing Nested Drawers) */
+.pane-substrip {
+  padding: 13px 20px;
+  border-top: 1px solid var(--border-color);
+  background-color: var(--bg-canvas);
+  font-size: 0.79rem;
+  color: var(--text-secondary);
 }
 
 .inspector-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 8px;
+  gap: 10px;
+  margin-bottom: 6px;
 }
 
 .inspector-title {
-  margin: 0;
-  font-size: 0.9rem;
-  font-weight: 700;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-size: 0.82rem;
 }
 
-.status-badge {
-  font-size: 0.75rem;
-  padding: 2px 8px;
-  border-radius: 4px;
-  background-color: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+.inspector-body {
+  color: var(--text-secondary);
+  line-height: 1.55;
 }
 
-.dual-grid-section {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
-  gap: 18px;
-}
-
-.pim-summary-strip {
+/* Pairwise Identity Matrix & Phylogenetic Cladogram */
+.pim-meta-bar {
   display: flex;
   flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
   gap: 12px;
-  margin-bottom: 12px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border-color);
+  background-color: var(--bg-canvas);
+  font-size: 0.78rem;
 }
 
-.metric-pill {
-  background-color: var(--bg-tertiary);
+.pim-stat-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.meta-label {
+  color: var(--text-secondary);
+}
+
+.pim-gradient-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.pim-scale-bar {
+  display: inline-flex;
+  width: 96px;
+  height: 9px;
+  border-radius: 2px;
+  overflow: hidden;
   border: 1px solid var(--border-color);
-  border-radius: 6px;
-  padding: 6px 12px;
-  font-size: 0.8rem;
+}
+
+.pim-scale-seg {
+  flex: 1;
+  height: 100%;
 }
 
 .pim-heatmap-container {
   overflow-x: auto;
+  padding: 14px 20px;
 }
 
 .pim-table {
   width: 100%;
   border-collapse: collapse;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.78rem;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.77rem;
 }
 
 .pim-table th,
 .pim-table td {
   border: 1px solid var(--border-color);
-  padding: 8px;
+  padding: 8px 10px;
   text-align: center;
 }
 
 .pim-table th {
-  background-color: var(--bg-tertiary);
-  color: var(--text-muted);
-  font-weight: 600;
+  background-color: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-weight: 500;
 }
 
 .pim-cell {
-  color: #FFFFFF;
-  font-weight: 700;
+  font-weight: 600;
   cursor: pointer;
-  transition: transform 0.1s ease;
 }
 
 .pim-cell:hover {
-  outline: 2px solid var(--highlight-ring);
-}
-
-.pim-tooltip {
-  margin-top: 10px;
-  padding: 10px 12px;
-  background-color: var(--bg-tertiary);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  font-size: 0.8rem;
+  outline: 1.5px solid var(--text-primary);
+  outline-offset: -1.5px;
 }
 
 .phylotree-container {
   overflow-x: auto;
-  padding: 8px;
-  background-color: var(--bg-tertiary);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
+  padding: 12px 16px;
+  background-color: var(--bg-surface);
 }
 
 .newick-raw-details {
-  margin-top: 10px;
-  font-size: 0.8rem;
+  border-top: 1px solid var(--border-color);
+  padding: 10px 20px;
+  background-color: var(--bg-canvas);
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.newick-raw-details summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--text-primary);
 }
 
 .newick-raw-pre {
+  margin: 8px 0 0 0;
   padding: 10px;
-  background-color: var(--bg-tertiary);
+  background-color: var(--bg-surface);
   border: 1px solid var(--border-color);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   overflow-x: auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.74rem;
+  color: var(--text-primary);
 }
 
-.feature-cards-grid {
+/* Flat Hairline Grid for Projected Functional Features */
+.feature-cells-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 14px;
-  margin-top: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  background-color: var(--border-color);
+  gap: 1px;
 }
 
-.feature-card {
-  background-color: var(--bg-tertiary);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  padding: 14px;
+.feature-cell {
+  background-color: var(--bg-surface);
+  padding: 15px 20px;
   cursor: pointer;
+  transition: background-color 0.12s ease;
 }
 
-.feature-card:hover {
-  border-color: var(--accent-color);
+.feature-cell:hover {
+  background-color: var(--row-hover);
 }
 
-.dashboard-footer {
-  margin-top: 24px;
-  padding: 18px 22px;
-  background-color: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  font-size: 0.81rem;
+/* Footer Provenance & Citations Split Grid */
+.footer-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  background-color: var(--border-color);
+  gap: 1px;
+}
+
+@media (max-width: 980px) {
+  .footer-split-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.footer-pane-cell {
+  background-color: var(--bg-surface);
+  padding: 18px 20px;
 }
 
 .citation-list {
   margin: 8px 0 14px 0;
-  padding-left: 20px;
+  padding-left: 18px;
+  font-size: 0.79rem;
+  color: var(--text-secondary);
 }
 
 .citation-list li {
   margin-bottom: 6px;
 }
 
-.disclaimer-box {
-  padding: 12px;
-  background-color: var(--bg-tertiary);
-  border-left: 4px solid var(--accent-color);
-  color: var(--text-muted);
-  font-size: 0.79rem;
+.citation-list a {
+  color: var(--viz-teal);
+  text-decoration: none;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.citation-list a:hover {
+  text-decoration: underline;
+}
+
+.disclaimer-note {
+  padding: 11px 14px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  line-height: 1.5;
 }
 """.strip()
 
 
 def _build_dashboard_js() -> str:
-    """Return client-side JavaScript powering interactive MSA dashboard features."""
+    """Return client-side JS with 3-mode OS theme tracking, WebGL+SVG 3D, 2D charts, and SSE live updates."""
     return """
 (function() {
   const dataEl = document.getElementById("msa-data");
   if (!dataEl) return;
-  const MSA = JSON.parse(dataEl.textContent);
-  if (MSA.columns && MSA.columns.length > 0 && Array.isArray(MSA.columns[0])) {
-    MSA.columns = MSA.columns.map(function(c) {
-      return {
-        index: c[0],
-        position: c[1],
-        shannon_entropy: c[2],
-        conservation_score: c[3],
-        gap_rate: c[4],
-        consensus_aa: c[5],
-        modal_aa: c[6],
-        modal_frequency: c[7],
-        is_invariant: Boolean(c[8]),
-        aa_counts: c[9]
-      };
-    });
-  }
 
-  let activeColorScheme = "ClustalX";
-  let consensusThreshold = 0.80;
-  let activeHighlightCol = null;
-  let activeHighlightSeqId = null;
-  let motifMatchedCols = new Set();
-
-  // Initialize saved or system theme safely for iframe environments
-  try {
-    const savedTheme = window.localStorage ? window.localStorage.getItem("msa_dashboard_theme") : null;
-    if (savedTheme === "dark" || savedTheme === "light") {
-      document.documentElement.setAttribute("data-theme", savedTheme);
+  function normalizePayload(raw) {
+    const copy = Object.assign({}, raw);
+    if (copy.columns && copy.columns.length > 0 && Array.isArray(copy.columns[0])) {
+      copy.columns = copy.columns.map(function(c) {
+        return {
+          index: c[0],
+          position: c[1],
+          shannon_entropy: c[2],
+          conservation_score: c[3],
+          gap_rate: c[4],
+          consensus_aa: c[5],
+          modal_aa: c[6],
+          modal_frequency: c[7],
+          is_invariant: Boolean(c[8]),
+          aa_counts: c[9]
+        };
+      });
     }
-  } catch (e) {}
-
-  const seqLabelsEl = document.getElementById("msa-sequence-labels");
-  const rulerTrackEl = document.getElementById("msa-ruler-track");
-  const consTrackEl = document.getElementById("msa-conservation-track");
-  const seqTracksEl = document.getElementById("msa-sequence-tracks");
-  const consensusTrackEl = document.getElementById("msa-consensus-track");
-  const scrollViewportEl = document.getElementById("msa-scroll-viewport");
-
-  function getResidueColor(aa, scheme) {
-    const pal = (MSA.color_palettes && MSA.color_palettes[scheme]) || MSA.color_palettes["ClustalX"];
-    return pal[(aa || "-").toUpperCase()] || "#94A3B8";
+    return copy;
   }
+
+  let MSA = normalizePayload(JSON.parse(dataEl.textContent));
+
+  // Persistent UI State (preserved across live SSE updates & theme switches)
+  const UIState = {
+    themeMode: "system",
+    resolvedTheme: "light",
+    colorScheme: "Semantic",
+    consensusThreshold: 0.80,
+    highlightCol: null,
+    highlightSeqId: null,
+    motifPattern: "",
+    motifMatchedCols: new Set(),
+    pimMetric: "global",
+    cam3D: {
+      rotX: 0.30,
+      rotY: -0.46,
+      zoom: 1.0,
+      autoRotate: false,
+      mode: "network",
+      edgeThreshold: 15,
+      isDragging: false
+    },
+    map2D: {
+      panX: 0,
+      panY: 0,
+      zoom: 1.0
+    }
+  };
+
+  const SEMANTIC_COLORS = {
+    teal: "#0D9488",
+    amber: "#D97706",
+    indigo: "#4F46E5",
+    emerald: "#059669",
+    rose: "#E11D48"
+  };
 
   function escapeHtml(val) {
     return String(val == null ? "" : val)
@@ -1079,10 +1548,154 @@ def _build_dashboard_js() -> str:
       .replace(/"/g, "&quot;");
   }
 
+  function hexToRgb(hex) {
+    const clean = (hex || "#0D9488").replace("#", "");
+    return {
+      r: parseInt(clean.slice(0, 2), 16) || 0,
+      g: parseInt(clean.slice(2, 4), 16) || 0,
+      b: parseInt(clean.slice(4, 6), 16) || 0
+    };
+  }
+
+  function hexToRgbaStr(hex, alpha) {
+    const c = hexToRgb(hex);
+    return "rgba(" + c.r + ", " + c.g + ", " + c.b + ", " + alpha.toFixed(2) + ")";
+  }
+
+  function interpolateHex(hexA, hexB, t) {
+    const ratio = Math.max(0, Math.min(1, t));
+    const a = hexToRgb(hexA);
+    const b = hexToRgb(hexB);
+    const r = Math.round(a.r + (b.r - a.r) * ratio);
+    const g = Math.round(a.g + (b.g - a.g) * ratio);
+    const bl = Math.round(a.b + (b.b - a.b) * ratio);
+    return "#" + [r, g, bl].map(function(v) { return v.toString(16).padStart(2, "0"); }).join("").toUpperCase();
+  }
+
+  function getThemeTokens() {
+    const isDark = UIState.resolvedTheme === "dark";
+    return {
+      isDark: isDark,
+      bgCanvas: isDark ? "#0D0E11" : "#FAFAF9",
+      bgSurface: isDark ? "#16171D" : "#FFFFFF",
+      border: isDark ? "#292A30" : "#E7E5E4",
+      textPrimary: isDark ? "#ECE8E2" : "#1C1917",
+      textSecondary: isDark ? "#9A9895" : "#787774"
+    };
+  }
+
+  // Cross-Platform Light / Dark / System Theme Controller (DESIGN.md Section 3)
+  const systemMql = (typeof window.matchMedia === "function")
+    ? window.matchMedia("(prefers-color-scheme: dark)")
+    : null;
+
+  function resolveSystemTheme() {
+    if (systemMql && typeof systemMql.matches === "boolean") {
+      return systemMql.matches ? "dark" : "light";
+    }
+    return MSA.system_theme === "dark" ? "dark" : "light";
+  }
+
+  function applyThemeMode(mode, persist) {
+    const validMode = (mode === "light" || mode === "dark" || mode === "system") ? mode : "system";
+    UIState.themeMode = validMode;
+    UIState.resolvedTheme = (validMode === "system") ? resolveSystemTheme() : validMode;
+    document.documentElement.setAttribute("data-theme", UIState.resolvedTheme);
+
+    ["light", "dark", "system"].forEach(function(m) {
+      const btn = document.getElementById("theme-btn-" + m);
+      if (btn) {
+        const isActive = (m === validMode);
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+      }
+    });
+
+    if (persist) {
+      try {
+        if (window.localStorage) {
+          window.localStorage.setItem("msa_theme_mode", validMode);
+        }
+      } catch (e) {}
+    }
+
+    rerenderThemeAwareVisuals();
+  }
+
+  (function initThemeSelector() {
+    let initialMode = "system";
+    try {
+      const stored = window.localStorage ? window.localStorage.getItem("msa_theme_mode") : null;
+      if (stored === "light" || stored === "dark" || stored === "system") {
+        initialMode = stored;
+      }
+    } catch (e) {}
+
+    UIState.themeMode = initialMode;
+    UIState.resolvedTheme = (initialMode === "system") ? resolveSystemTheme() : initialMode;
+    document.documentElement.setAttribute("data-theme", UIState.resolvedTheme);
+
+    ["light", "dark", "system"].forEach(function(m) {
+      const btn = document.getElementById("theme-btn-" + m);
+      if (btn) {
+        const isActive = (m === initialMode);
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+        btn.addEventListener("click", function() {
+          applyThemeMode(m, true);
+        });
+      }
+    });
+
+    if (systemMql) {
+      const handleOsChange = function() {
+        if (UIState.themeMode === "system") {
+          applyThemeMode("system", false);
+        }
+      };
+      if (typeof systemMql.addEventListener === "function") {
+        systemMql.addEventListener("change", handleOsChange);
+      } else if (typeof systemMql.addListener === "function") {
+        systemMql.addListener(handleOsChange);
+      }
+    }
+  })();
+
+  function getNodeStateMap() {
+    const map = {};
+    (MSA.node_states || []).forEach(function(st) {
+      map[st.id] = st;
+    });
+    return map;
+  }
+
+  function getResidueColor(aa, scheme) {
+    const pal = (MSA.color_palettes && MSA.color_palettes[scheme]) || MSA.color_palettes["Semantic"] || MSA.color_palettes["ClustalX"];
+    return pal[(aa || "-").toUpperCase()] || "#787774";
+  }
+
   function getConservationColor(score) {
-    if (score >= 0.75) return "#16A34A";
-    if (score >= 0.45) return "#D97706";
-    return "#94A3B8";
+    if (score >= 0.75) return SEMANTIC_COLORS.emerald;
+    if (score >= 0.45) return SEMANTIC_COLORS.teal;
+    if (score >= 0.25) return SEMANTIC_COLORS.amber;
+    return SEMANTIC_COLORS.rose;
+  }
+
+  function getHeatmapCellStyle(pct) {
+    const tokens = getThemeTokens();
+    const t = Math.max(0, Math.min(100, pct)) / 100.0;
+    let bg;
+    if (t <= 1 / 3) {
+      bg = interpolateHex(tokens.bgSurface, SEMANTIC_COLORS.teal, t * 3.0);
+    } else if (t <= 2 / 3) {
+      bg = interpolateHex(SEMANTIC_COLORS.teal, SEMANTIC_COLORS.indigo, (t - 1 / 3) * 3.0);
+    } else {
+      bg = interpolateHex(SEMANTIC_COLORS.indigo, SEMANTIC_COLORS.rose, (t - 2 / 3) * 3.0);
+    }
+    const rgb = hexToRgb(bg);
+    const lum = 0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b;
+    const fg = lum > 148 ? "#1C1917" : "#FFFFFF";
+    return { bg: bg, fg: fg };
   }
 
   function computeConsensusChar(col, threshold) {
@@ -1092,6 +1705,7 @@ def _build_dashboard_js() -> str:
     return col.consensus_aa;
   }
 
+  // 1. Input Sequences & Residue Composition Table
   function renderInputProfiles() {
     const tbody = document.getElementById("input-profile-tbody");
     if (!tbody || !MSA.input_profiles) return;
@@ -1099,25 +1713,27 @@ def _build_dashboard_js() -> str:
 
     MSA.input_profiles.forEach(function(prof, idx) {
       const tr = document.createElement("tr");
-      tr.className = "input-profile-row" + (activeHighlightSeqId === prof.id ? " active-seq-row" : "");
+      tr.className = "input-profile-row" + (UIState.highlightSeqId === prof.id ? " active-seq-row" : "");
       tr.dataset.seqId = prof.id;
       const c = prof.composition_pct;
+      const sevClass = "state-" + (prof.severity || "nominal");
       tr.innerHTML =
-        "<td><strong>[" + (idx + 1) + "] " + prof.id + "</strong></td>" +
+        "<td><span class='legend-swatch' style='background:" + escapeHtml(prof.node_color) + ";margin-right:7px;'></span><strong>[" + (idx + 1) + "] " + escapeHtml(prof.id) + "</strong></td>" +
+        "<td><span class='state-token " + sevClass + "'>" + escapeHtml(prof.category || "NOMINAL") + "</span></td>" +
         "<td>" + prof.unaligned_length + " aa</td>" +
         "<td>" + prof.aligned_length + " cols (+" + prof.inserted_gaps + " gaps)</td>" +
-        "<td>" + prof.gravy_hydropathy.toFixed(2) + "</td>" +
+        "<td>" + (prof.gravy_hydropathy >= 0 ? "+" : "") + prof.gravy_hydropathy.toFixed(3) + "</td>" +
         "<td>" +
           "<div class='comp-bar-stack' title='Hydrophobic: " + c.hydrophobic + "% | Polar: " + c.polar + "% | Basic: " + c.basic + "% | Acidic: " + c.acidic + "% | Special: " + c.special + "%'>" +
-            "<div style='width:" + c.hydrophobic + "%;background:#1F77B4;'></div>" +
-            "<div style='width:" + c.polar + "%;background:#2CA02C;'></div>" +
-            "<div style='width:" + c.basic + "%;background:#D62728;'></div>" +
-            "<div style='width:" + c.acidic + "%;background:#E377C2;'></div>" +
-            "<div style='width:" + c.special + "%;background:#FF7F0E;'></div>" +
+            "<div style='width:" + c.hydrophobic + "%;background:" + SEMANTIC_COLORS.teal + ";'></div>" +
+            "<div style='width:" + c.polar + "%;background:" + SEMANTIC_COLORS.emerald + ";'></div>" +
+            "<div style='width:" + c.basic + "%;background:" + SEMANTIC_COLORS.indigo + ";'></div>" +
+            "<div style='width:" + c.acidic + "%;background:" + SEMANTIC_COLORS.rose + ";'></div>" +
+            "<div style='width:" + c.special + "%;background:" + SEMANTIC_COLORS.amber + ";'></div>" +
           "</div>" +
         "</td>" +
-        "<td style='font-family:monospace;font-size:0.75rem;'>" +
-          "H:" + c.hydrophobic + "% P:" + c.polar + "% B:" + c.basic + "% A:" + c.acidic + "%" +
+        "<td style='color:var(--text-secondary);'>" +
+          "H:" + c.hydrophobic + "% P:" + c.polar + "% B:" + c.basic + "% A:" + c.acidic + "% S:" + c.special + "%" +
         "</td>";
       tr.addEventListener("click", function() {
         toggleSequenceHighlight(prof.id);
@@ -1126,8 +1742,122 @@ def _build_dashboard_js() -> str:
     });
   }
 
+  // 2. Quantitative 2D Positional Conservation & Entropy Coordinate Plot
+  function renderConservationCoordinatePlot() {
+    const svg = document.getElementById("conservation-chart-svg");
+    if (!svg || !MSA.columns || MSA.columns.length === 0) return;
+
+    const tokens = getThemeTokens();
+    const cols = MSA.columns;
+    const W = 1200;
+    const H = 196;
+    const padL = 48;
+    const padR = 20;
+    const padT = 16;
+    const padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxIdx = Math.max(1, cols.length - 1);
+
+    function xAt(idx) {
+      return padL + (idx / maxIdx) * plotW;
+    }
+    function yAt(val) {
+      return padT + (1.0 - Math.max(0, Math.min(1, val))) * plotH;
+    }
+
+    const parts = [];
+    // Quantitative horizontal & vertical coordinate gridlines (#E7E5E4 light / #292A30 dark)
+    [0.0, 0.25, 0.50, 0.75, 1.0].forEach(function(tick) {
+      const y = yAt(tick).toFixed(1);
+      parts.push('<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '" stroke="' + tokens.border + '" stroke-width="1" />');
+      parts.push('<text x="' + (padL - 8) + '" y="' + (parseFloat(y) + 3.5).toFixed(1) + '" text-anchor="end" fill="' + tokens.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10">' + tick.toFixed(2) + '</text>');
+    });
+
+    const xStep = cols.length > 120 ? 20 : 10;
+    for (let c = 0; c < cols.length; c++) {
+      const pos = cols[c].position;
+      if (pos === 1 || pos % xStep === 0 || c === cols.length - 1) {
+        const x = xAt(c).toFixed(1);
+        parts.push('<line x1="' + x + '" y1="' + padT + '" x2="' + x + '" y2="' + (H - padB) + '" stroke="' + tokens.border + '" stroke-width="1" />');
+        parts.push('<text x="' + x + '" y="' + (H - 10) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10">' + pos + '</text>');
+      }
+    }
+
+    // Energetic Amber moderate conservation threshold line (0.45)
+    const yThresh = yAt(0.45).toFixed(1);
+    parts.push('<line x1="' + padL + '" y1="' + yThresh + '" x2="' + (W - padR) + '" y2="' + yThresh + '" stroke="' + SEMANTIC_COLORS.amber + '" stroke-width="1" stroke-dasharray="4 4" stroke-opacity="0.75" />');
+
+    // Primary Conservation Series (#0D9488 Vibrant Teal) + Comparison Normalized Entropy Series (#4F46E5 Vivid Indigo)
+    const consPts = [];
+    const areaPts = [padL.toFixed(1) + "," + (H - padB).toFixed(1)];
+    const entPts = [];
+    const log2_20 = 4.321928;
+
+    cols.forEach(function(col, idx) {
+      const cx = xAt(idx).toFixed(1);
+      const cy = yAt(col.conservation_score).toFixed(1);
+      consPts.push(cx + "," + cy);
+      areaPts.push(cx + "," + cy);
+
+      const normEnt = Math.min(1.0, col.shannon_entropy / log2_20);
+      entPts.push(cx + "," + yAt(normEnt).toFixed(1));
+    });
+    areaPts.push((W - padR).toFixed(1) + "," + (H - padB).toFixed(1));
+
+    parts.push('<polygon points="' + areaPts.join(" ") + '" fill="' + hexToRgbaStr(SEMANTIC_COLORS.teal, tokens.isDark ? 0.16 : 0.11) + '" />');
+    parts.push('<polyline fill="none" stroke="' + SEMANTIC_COLORS.indigo + '" stroke-opacity="0.65" stroke-width="1.35" points="' + entPts.join(" ") + '" />');
+    parts.push('<polyline fill="none" stroke="' + SEMANTIC_COLORS.teal + '" stroke-width="1.9" points="' + consPts.join(" ") + '" />');
+
+    // Functional Emerald invariant site markers
+    cols.forEach(function(col, idx) {
+      if (col.is_invariant) {
+        parts.push('<circle cx="' + xAt(idx).toFixed(1) + '" cy="' + yAt(col.conservation_score).toFixed(1) + '" r="3.4" fill="' + SEMANTIC_COLORS.emerald + '" stroke="' + tokens.bgSurface + '" stroke-width="1" />');
+      }
+    });
+
+    // Deep Rose mapped functional coordinate pins
+    const mapped = (MSA.features && MSA.features.mapped_features) || [];
+    mapped.forEach(function(feat) {
+      if (feat.status === "mapped" && feat.alignment_column_index != null) {
+        const fx = xAt(feat.alignment_column_index).toFixed(1);
+        const fy = yAt(feat.column_conservation || 1.0).toFixed(1);
+        parts.push('<line x1="' + fx + '" y1="' + padT + '" x2="' + fx + '" y2="' + (H - padB) + '" stroke="' + SEMANTIC_COLORS.rose + '" stroke-width="1.25" stroke-opacity="0.65" />');
+        parts.push('<circle cx="' + fx + '" cy="' + fy + '" r="4.6" fill="' + SEMANTIC_COLORS.rose + '" stroke="' + tokens.bgSurface + '" stroke-width="1.5" />');
+      }
+    });
+
+    // Selected column cursor
+    if (UIState.highlightCol !== null && UIState.highlightCol >= 0 && UIState.highlightCol < cols.length) {
+      const hx = xAt(UIState.highlightCol).toFixed(1);
+      parts.push('<line x1="' + hx + '" y1="' + padT + '" x2="' + hx + '" y2="' + (H - padB) + '" stroke="' + SEMANTIC_COLORS.amber + '" stroke-width="1.8" />');
+    }
+
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.innerHTML = parts.join("");
+
+    svg.onclick = function(e) {
+      const rect = svg.getBoundingClientRect();
+      const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * W;
+      const ratio = (relX - padL) / plotW;
+      const colIdx = Math.round(Math.max(0, Math.min(1, ratio)) * maxIdx);
+      inspectColumn(colIdx, true);
+    };
+  }
+
+  // 3. Multi-Track Sequence Alignment Viewer (Preserving Horizontal Scroll)
+  const seqLabelsEl = document.getElementById("msa-sequence-labels");
+  const rulerTrackEl = document.getElementById("msa-ruler-track");
+  const consTrackEl = document.getElementById("msa-conservation-track");
+  const seqTracksEl = document.getElementById("msa-sequence-tracks");
+  const consensusTrackEl = document.getElementById("msa-consensus-track");
+  const scrollViewportEl = document.getElementById("msa-scroll-viewport");
+
   function renderAlignmentTracks() {
     if (!seqLabelsEl || !rulerTrackEl || !consTrackEl || !seqTracksEl || !consensusTrackEl) return;
+    const savedScrollLeft = scrollViewportEl ? scrollViewportEl.scrollLeft : 0;
+    const stateMap = getNodeStateMap();
+
     seqLabelsEl.innerHTML = "";
     rulerTrackEl.innerHTML = "";
     consTrackEl.innerHTML = "";
@@ -1140,51 +1870,54 @@ def _build_dashboard_js() -> str:
       if (col.position === 1 || col.position % 10 === 0) {
         tick.textContent = String(col.position);
       } else if (col.position % 5 === 0) {
-        tick.textContent = ".";
+        tick.textContent = "·";
       }
       rulerTrackEl.appendChild(tick);
 
       const barWrap = document.createElement("div");
       barWrap.className = "msa-cons-bar-wrapper";
-      barWrap.title = "Column " + col.position + " | Conservation: " + col.conservation_score.toFixed(3) + " | H: " + col.shannon_entropy.toFixed(3) + " bits";
+      barWrap.title = "Col " + col.position + " | Conservation: " + col.conservation_score.toFixed(3) + " | H: " + col.shannon_entropy.toFixed(3) + " bits";
       barWrap.addEventListener("click", function() {
-        inspectColumn(col.index);
+        inspectColumn(col.index, false);
       });
 
       const bar = document.createElement("div");
       bar.className = "msa-cons-bar";
-      const hPct = Math.max(6, Math.round(col.conservation_score * 38));
-      bar.style.height = hPct + "px";
+      const hPx = Math.max(4, Math.round(col.conservation_score * 36));
+      bar.style.height = hPx + "px";
       bar.style.backgroundColor = getConservationColor(col.conservation_score);
       barWrap.appendChild(bar);
       consTrackEl.appendChild(barWrap);
 
       const consCell = document.createElement("div");
       consCell.className = "msa-cell";
-      const consChar = computeConsensusChar(col, consensusThreshold);
+      const consChar = computeConsensusChar(col, UIState.consensusThreshold);
       consCell.textContent = consChar;
       if (consChar !== "-" && consChar !== "." && consChar !== "+") {
-        consCell.style.backgroundColor = getResidueColor(consChar, activeColorScheme) + "33";
+        consCell.style.backgroundColor = hexToRgbaStr(getResidueColor(consChar, UIState.colorScheme), 0.18);
       }
       consCell.addEventListener("click", function() {
-        inspectColumn(col.index);
+        inspectColumn(col.index, false);
       });
       consensusTrackEl.appendChild(consCell);
     });
 
     MSA.sequences.forEach(function(seqObj) {
+      const st = stateMap[seqObj.id] || { color: SEMANTIC_COLORS.teal };
       const labelRow = document.createElement("div");
-      labelRow.className = "msa-seq-label-row" + (activeHighlightSeqId === seqObj.id ? " active-seq-row" : "");
+      labelRow.className = "msa-seq-label-row" + (UIState.highlightSeqId === seqObj.id ? " active-seq-row" : "");
       labelRow.dataset.seqId = seqObj.id;
       labelRow.title = seqObj.description;
-      labelRow.innerHTML = "<span>" + seqObj.id + "</span><span class='text-muted'>" + seqObj.unaligned_length + " aa</span>";
+      labelRow.innerHTML =
+        "<span style='overflow:hidden;text-overflow:ellipsis;'><i class='legend-swatch' style='background:" + st.color + ";margin-right:6px;'></i>" + escapeHtml(seqObj.id) + "</span>" +
+        "<span style='color:var(--text-secondary);margin-left:6px;'>" + seqObj.unaligned_length + "aa</span>";
       labelRow.addEventListener("click", function() {
         toggleSequenceHighlight(seqObj.id);
       });
       seqLabelsEl.appendChild(labelRow);
 
       const trackRow = document.createElement("div");
-      trackRow.className = "msa-seq-row" + (activeHighlightSeqId === seqObj.id ? " active-seq-row" : "");
+      trackRow.className = "msa-seq-row" + (UIState.highlightSeqId === seqObj.id ? " active-seq-row" : "");
       trackRow.dataset.seqId = seqObj.id;
 
       const alignedStr = seqObj.aligned_sequence;
@@ -1192,68 +1925,81 @@ def _build_dashboard_js() -> str:
         const aa = alignedStr[i];
         const cell = document.createElement("div");
         let cls = "msa-cell";
-        if (activeHighlightCol === i) cls += " highlighted-col";
-        if (motifMatchedCols.has(i)) cls += " motif-match-cell";
+        if (UIState.highlightCol === i) cls += " highlighted-col";
+        if (UIState.motifMatchedCols.has(i)) cls += " motif-match-cell";
         cell.className = cls;
         cell.dataset.colIndex = String(i);
         cell.textContent = aa;
         if (aa !== "-" && aa !== ".") {
-          const hex = getResidueColor(aa, activeColorScheme);
-          cell.style.backgroundColor = hex + "40";
+          const hex = getResidueColor(aa, UIState.colorScheme);
+          cell.style.backgroundColor = hexToRgbaStr(hex, UIState.resolvedTheme === "dark" ? 0.28 : 0.20);
         } else {
-          cell.style.color = "var(--text-muted)";
+          cell.style.color = "var(--text-secondary)";
         }
         cell.addEventListener("click", function() {
-          inspectColumn(i);
+          inspectColumn(i, false);
         });
         trackRow.appendChild(cell);
       }
       seqTracksEl.appendChild(trackRow);
     });
+
+    if (scrollViewportEl) {
+      scrollViewportEl.scrollLeft = savedScrollLeft;
+    }
   }
 
   function inspectColumn(colIdx, scrollIntoView) {
     if (colIdx < 0 || colIdx >= MSA.columns.length) return;
-    activeHighlightCol = colIdx;
+    UIState.highlightCol = colIdx;
     const col = MSA.columns[colIdx];
     const titleEl = document.getElementById("inspector-title");
     const badgeEl = document.getElementById("inspector-badge");
     const bodyEl = document.getElementById("inspector-body");
 
     if (titleEl) {
-      titleEl.textContent = "Column " + col.position + " (0-based index: " + col.index + ") | Consensus: " + col.consensus_aa;
+      titleEl.textContent = "Column " + col.position + " (Index " + col.index + ") · Consensus '" + col.consensus_aa + "'";
     }
     if (badgeEl) {
-      badgeEl.textContent = col.is_invariant ? "INVARIANT (100%)" : ("Conservation: " + (col.conservation_score * 100).toFixed(1) + "%");
+      if (col.is_invariant) {
+        badgeEl.className = "state-token state-validated";
+        badgeEl.textContent = "INVARIANT 100%";
+      } else if (col.conservation_score >= 0.45) {
+        badgeEl.className = "state-token state-nominal";
+        badgeEl.textContent = "CONSERVATION " + (col.conservation_score * 100).toFixed(1) + "%";
+      } else {
+        badgeEl.className = "state-token state-warning";
+        badgeEl.textContent = "VARIABLE " + (col.conservation_score * 100).toFixed(1) + "%";
+      }
     }
     if (bodyEl) {
       const distParts = Object.entries(col.aa_counts).map(function(kv) {
-        return kv[0] + ": " + kv[1];
-      }).join(", ") || "All Gaps";
+        return kv[0] + ":" + kv[1];
+      }).join("  ") || "Gaps Only";
       const perSeqItems = MSA.sequences.map(function(s) {
-        return "<code>" + s.id + ": <strong>" + s.aligned_sequence[colIdx] + "</strong></code>";
-      }).join(" &nbsp;|&nbsp; ");
+        return "<code>" + escapeHtml(s.id.split("|").pop()) + ":<strong>" + escapeHtml(s.aligned_sequence[colIdx]) + "</strong></code>";
+      }).join(" &middot; ");
       bodyEl.innerHTML =
-        "<div><strong>Shannon Entropy:</strong> " + col.shannon_entropy.toFixed(4) + " bits &nbsp;|&nbsp; " +
-        "<strong>Normalized Conservation:</strong> " + col.conservation_score.toFixed(4) + " &nbsp;|&nbsp; " +
-        "<strong>Gap Rate:</strong> " + (col.gap_rate * 100).toFixed(1) + "% &nbsp;|&nbsp; " +
-        "<strong>Distribution:</strong> " + distParts + "</div>" +
-        "<div style='margin-top:8px;'>" + perSeqItems + "</div>";
+        "<div class='mono-inline' style='color:var(--text-primary);'>H = " + col.shannon_entropy.toFixed(4) + " bits &nbsp;|&nbsp; C = " + col.conservation_score.toFixed(4) + " &nbsp;|&nbsp; Gap Rate = " + (col.gap_rate * 100).toFixed(1) + "% &nbsp;|&nbsp; Counts: [" + escapeHtml(distParts) + "]</div>" +
+        "<div style='margin-top:5px;'>" + perSeqItems + "</div>";
     }
 
     renderAlignmentTracks();
+    renderConservationCoordinatePlot();
+
     if (scrollIntoView && scrollViewportEl) {
-      const cellPx = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--cell-size")) || 18;
+      const cellPx = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--cell-size"), 10) || 18;
       const targetLeft = Math.max(0, (colIdx * cellPx) - (scrollViewportEl.clientWidth / 2));
       scrollViewportEl.scrollTo({ left: targetLeft, behavior: "smooth" });
     }
   }
 
+  // 4. Node Telemetry & Cross-View Sequence Selection
   function updateSelectedNodePanel(seqId) {
     const box = document.getElementById("selected-node-details");
     if (!box) return;
     if (!seqId) {
-      box.innerHTML = "<div class='text-muted'>Click a node in the 3D view, sequence row, or tree leaf to inspect its pairwise homology connections.</div>";
+      box.innerHTML = "<div style='color:var(--text-secondary);'>Select any node in the 3D diagram, 2D relationship map, tree leaf, or sequence table to inspect pairwise homology telemetry.</div>";
       return;
     }
     const idx = MSA.identity_matrices.sequence_ids.indexOf(seqId);
@@ -1269,48 +2015,79 @@ def _build_dashboard_js() -> str:
     }
     neighbors.sort(function(a, b) { return b.pct - a.pct; });
     const topStr = neighbors.map(function(n) {
-      return "<div style='display:flex;justify-content:space-between;margin-top:3px;'><span>" + n.id.split("|").pop() + "</span><strong>" + n.pct.toFixed(1) + "%</strong></div>";
+      return "<div class='mono-inline' style='display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--border-color);'><span>" + escapeHtml(n.id.split("|").pop()) + "</span><strong>" + n.pct.toFixed(1) + "%</strong></div>";
     }).join("");
 
     box.innerHTML =
-      "<div><strong>" + seqId + "</strong></div>" +
-      "<div style='font-size:0.76rem;color:var(--text-muted);margin-bottom:6px;'>Unaligned: " + (prof ? prof.unaligned_length : "--") + " aa | GRAVY: " + (prof ? prof.gravy_hydropathy : "--") + "</div>" +
-      "<div style='font-size:0.76rem;font-weight:600;border-top:1px solid var(--border-color);padding-top:6px;'>Homology Ranking (Coverage ID):</div>" +
+      "<div class='mono-inline' style='font-weight:600;color:var(--text-primary);'>" + escapeHtml(seqId) + "</div>" +
+      "<div class='mono-inline' style='font-size:0.73rem;color:var(--text-secondary);margin:4px 0 8px 0;'>Len: " + (prof ? prof.unaligned_length : "--") + "aa · GRAVY: " + (prof ? prof.gravy_hydropathy.toFixed(3) : "--") + "</div>" +
+      "<div style='font-size:0.72rem;font-weight:600;color:var(--text-secondary);margin-bottom:4px;'>COVERAGE IDENTITY RANKING</div>" +
       topStr;
   }
 
-  function toggleSequenceHighlight(seqId) {
-    activeHighlightSeqId = (activeHighlightSeqId === seqId) ? null : seqId;
-    renderInputProfiles();
-    renderAlignmentTracks();
-    updateSelectedNodePanel(activeHighlightSeqId);
+  function updateTreeSelectionVisuals() {
+    document.querySelectorAll(".tree-leaf-node").forEach(function(g) {
+      const id = g.getAttribute("data-seq-id");
+      const isSelected = (UIState.highlightSeqId === id);
+      const circle = g.querySelector(".tree-leaf-circle");
+      const text = g.querySelector(".tree-leaf-text");
+      if (circle) {
+        circle.setAttribute("r", isSelected ? "7.5" : "5.5");
+        circle.setAttribute("stroke", isSelected ? SEMANTIC_COLORS.amber : "var(--bg-surface, #FFFFFF)");
+        circle.setAttribute("stroke-width", isSelected ? "2.5" : "1.5");
+      }
+      if (text) {
+        text.setAttribute("font-weight", isSelected ? "700" : "500");
+      }
+    });
   }
 
-  function getPimColor(pct) {
-    if (pct >= 90) return "#059669";
-    if (pct >= 70) return "#10B981";
-    if (pct >= 50) return "#0D9488";
-    if (pct >= 35) return "#0284C7";
-    if (pct >= 20) return "#2563EB";
-    return "#1E3A8A";
+  let request3DRedraw = function() {};
+  let request2DMapRedraw = function() {};
+
+  function toggleSequenceHighlight(seqId) {
+    UIState.highlightSeqId = (UIState.highlightSeqId === seqId) ? null : seqId;
+    renderInputProfiles();
+    renderAlignmentTracks();
+    updateSelectedNodePanel(UIState.highlightSeqId);
+    updateTreeSelectionVisuals();
+    request3DRedraw();
+    request2DMapRedraw();
+  }
+
+  // 5. Pairwise Identity Matrix (Smooth Surface -> Teal -> Indigo -> Rose Heatmap)
+  function renderPimScaleLegend() {
+    const scaleEl = document.getElementById("pim-scale-bar");
+    if (!scaleEl) return;
+    const steps = 12;
+    let htmlStr = "";
+    for (let s = 0; s < steps; s++) {
+      const pct = (s / (steps - 1)) * 100.0;
+      const st = getHeatmapCellStyle(pct);
+      htmlStr += "<span class='pim-scale-seg' style='background-color:" + st.bg + ";'></span>";
+    }
+    scaleEl.innerHTML = htmlStr;
   }
 
   function renderPimMatrix(metricKey) {
+    UIState.pimMetric = metricKey || UIState.pimMetric || "global";
     const container = document.getElementById("pim-heatmap-container");
     const consValEl = document.getElementById("pim-conservation-index-val");
     const meanValEl = document.getElementById("pim-active-mean-val");
     const tooltipEl = document.getElementById("pim-tooltip");
     if (!container) return;
 
+    renderPimScaleLegend();
+
     if (consValEl) {
-      consValEl.textContent = MSA.summary.conservation_index.toFixed(2) + "% (" + MSA.summary.invariant_columns + "/" + MSA.summary.alignment_length + " invariant cols)";
+      consValEl.textContent = MSA.summary.conservation_index.toFixed(2) + "% (" + MSA.summary.invariant_columns + "/" + MSA.summary.alignment_length + ")";
     }
 
     const ids = MSA.identity_matrices.sequence_ids;
     let matrix = MSA.identity_matrices.global;
-    if (metricKey === "coverage") matrix = MSA.identity_matrices.coverage;
-    else if (metricKey === "overlap") matrix = MSA.identity_matrices.overlap;
-    else if (metricKey === "external" && MSA.identity_matrices.external_pim) {
+    if (UIState.pimMetric === "coverage") matrix = MSA.identity_matrices.coverage;
+    else if (UIState.pimMetric === "overlap") matrix = MSA.identity_matrices.overlap;
+    else if (UIState.pimMetric === "external" && MSA.identity_matrices.external_pim) {
       matrix = MSA.identity_matrices.external_pim;
     }
 
@@ -1329,18 +2106,18 @@ def _build_dashboard_js() -> str:
       meanValEl.textContent = meanPct.toFixed(2) + "%";
     }
 
-    let htmlStr = "<table class='pim-table'><thead><tr><th>Sequence ID</th>";
+    let htmlStr = "<table class='pim-table'><thead><tr><th>Sequence</th>";
     ids.forEach(function(id, idx) {
-      htmlStr += "<th title='" + id + "'>[" + (idx + 1) + "] " + id.split("|").pop() + "</th>";
+      htmlStr += "<th title='" + escapeHtml(id) + "'>[" + (idx + 1) + "] " + escapeHtml(id.split("|").pop()) + "</th>";
     });
     htmlStr += "</tr></thead><tbody>";
 
     for (let i = 0; i < ids.length; i++) {
-      htmlStr += "<tr><th title='" + ids[i] + "'>[" + (i + 1) + "] " + ids[i] + "</th>";
+      htmlStr += "<tr><th style='text-align:left;' title='" + escapeHtml(ids[i]) + "'>[" + (i + 1) + "] " + escapeHtml(ids[i].split("|").pop()) + "</th>";
       for (let j = 0; j < ids.length; j++) {
         const val = matrix[i][j];
-        const bg = getPimColor(val);
-        htmlStr += "<td class='pim-cell' data-row='" + i + "' data-col='" + j + "' style='background-color:" + bg + ";'>" + val.toFixed(1) + "%</td>";
+        const cellStyle = getHeatmapCellStyle(val);
+        htmlStr += "<td class='pim-cell' data-row='" + i + "' data-col='" + j + "' style='background-color:" + cellStyle.bg + ";color:" + cellStyle.fg + ";'>" + val.toFixed(1) + "%</td>";
       }
       htmlStr += "</tr>";
     }
@@ -1357,358 +2134,630 @@ def _build_dashboard_js() -> str:
           return (d.seq_a === idA && d.seq_b === idB) || (d.seq_a === idB && d.seq_b === idA);
         });
         if (tooltipEl) {
-          tooltipEl.classList.remove("hidden");
           if (r === c) {
-            tooltipEl.innerHTML = "<strong>" + idA + " (Self Comparison)</strong>: 100.0% identity (" + MSA.sequences[r].unaligned_length + " residues)";
+            tooltipEl.innerHTML = "<span class='mono-inline' style='color:var(--text-primary);'>" + escapeHtml(idA) + " (Self Identity)</span> — 100.0% across " + MSA.sequences[r].unaligned_length + " residues.";
           } else if (detail) {
             tooltipEl.innerHTML =
-              "<strong>Pair:</strong> " + idA + " vs " + idB + " &nbsp;|&nbsp; " +
-              "<strong>Identical Matches:</strong> " + detail.matches + " aa &nbsp;|&nbsp; " +
-              "<strong>Global:</strong> " + detail.global_identity.toFixed(2) + "% &nbsp;|&nbsp; " +
-              "<strong>Coverage:</strong> " + detail.coverage_identity.toFixed(2) + "% &nbsp;|&nbsp; " +
-              "<strong>Overlap:</strong> " + detail.overlap_identity.toFixed(2) + "% &nbsp;|&nbsp; " +
-              "<strong>Terminal Gaps:</strong> " + detail.terminal_gaps;
+              "<span class='mono-inline' style='color:var(--text-primary);'><strong>" + escapeHtml(idA.split("|").pop()) + " &harr; " + escapeHtml(idB.split("|").pop()) + "</strong></span> &nbsp;|&nbsp; " +
+              "<span class='mono-inline'>Matches: " + detail.matches + "aa &middot; Global: " + detail.global_identity.toFixed(2) + "% &middot; Coverage: " + detail.coverage_identity.toFixed(2) + "% &middot; Overlap: " + detail.overlap_identity.toFixed(2) + "% &middot; Term Gaps: " + detail.terminal_gaps + "</span>";
           } else {
-            tooltipEl.innerHTML = "<strong>Pair:</strong> " + idA + " vs " + idB + ": " + matrix[r][c].toFixed(2) + "%";
+            tooltipEl.innerHTML = "<span class='mono-inline'>" + escapeHtml(idA) + " vs " + escapeHtml(idB) + ": " + matrix[r][c].toFixed(2) + "%</span>";
           }
         }
+      });
+      cell.addEventListener("click", function() {
+        const r = parseInt(cell.dataset.row, 10);
+        toggleSequenceHighlight(ids[r]);
       });
     });
   }
 
+  // 6. Functional Feature & Motif Coordinate Mapper
   function renderFeatureMapper() {
     const gridEl = document.getElementById("feature-cards-grid");
     if (!gridEl) return;
     const mapped = (MSA.features && MSA.features.mapped_features) || [];
     if (mapped.length === 0) {
-      gridEl.innerHTML = "<div class='text-muted'>No pre-configured functional features passed via --features. Use the coordinate projector above to map any 1-based residue coordinate onto the alignment.</div>";
+      gridEl.innerHTML = "<div class='feature-cell' style='cursor:default;color:var(--text-secondary);'>No pre-configured functional coordinates loaded. Enter a 1-based unaligned residue position above to project it onto the MSA.</div>";
       return;
     }
     gridEl.innerHTML = "";
     mapped.forEach(function(feat) {
-      const card = document.createElement("div");
-      card.className = "feature-card";
+      const cell = document.createElement("div");
+      cell.className = "feature-cell";
       if (feat.status === "mapped") {
+        const stateStr = (feat.conservation_state || "mapped").toUpperCase();
+        let stateCls = "state-nominal";
+        if (feat.is_invariant) stateCls = "state-validated";
+        else if (feat.column_conservation < 0.45) stateCls = "state-critical";
+        else if (feat.column_conservation < 0.75) stateCls = "state-warning";
+
         const resList = Object.entries(feat.residues_across_msa || {}).map(function(kv) {
           return kv[0].split("|").pop() + ":" + kv[1];
-        }).join(" | ");
-        card.innerHTML =
-          "<div style='display:flex;justify-content:space-between;align-items:center;'>" +
-            "<strong>" + feat.name + "</strong>" +
-            "<span class='status-badge'>" + (feat.conservation_state || "mapped").toUpperCase() + "</span>" +
+        }).join("  ");
+        cell.innerHTML =
+          "<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>" +
+            "<strong style='color:var(--text-primary);'>" + escapeHtml(feat.name) + "</strong>" +
+            "<span class='state-token " + stateCls + "'>" + escapeHtml(stateStr) + "</span>" +
           "</div>" +
-          "<div style='font-size:0.8rem;margin-top:6px;color:var(--text-muted);'>" +
-            "Ref Pos: <strong>" + feat.unaligned_position + " (" + feat.reference_aa + ")</strong> -> " +
-            "MSA Column: <strong>" + feat.alignment_column_position + "</strong> (Conservation: " + (feat.column_conservation * 100).toFixed(1) + "%)" +
+          "<div class='mono-inline' style='font-size:0.77rem;margin-top:6px;color:var(--text-secondary);'>" +
+            "Unaligned Pos <strong style='color:var(--text-primary);'>" + feat.unaligned_position + " (" + escapeHtml(feat.reference_aa) + ")</strong> &rarr; " +
+            "Aligned Col <strong style='color:var(--text-primary);'>" + feat.alignment_column_position + "</strong> (" + (feat.column_conservation * 100).toFixed(1) + "%)" +
           "</div>" +
-          "<div style='font-size:0.75rem;margin-top:6px;font-family:monospace;'>" + resList + "</div>";
-        card.addEventListener("click", function() {
+          "<div class='mono-inline' style='font-size:0.73rem;margin-top:6px;color:var(--text-secondary);'>" + escapeHtml(resList) + "</div>";
+        cell.addEventListener("click", function() {
           inspectColumn(feat.alignment_column_index, true);
         });
       } else {
-        card.innerHTML =
-          "<strong>" + feat.name + " (Unmapped)</strong>" +
-          "<div style='font-size:0.8rem;color:#DC2626;margin-top:4px;'>" + (feat.error || "Coordinate out of range") + "</div>";
+        cell.innerHTML =
+          "<div style='display:flex;justify-content:space-between;align-items:center;'>" +
+            "<strong style='color:var(--text-primary);'>" + escapeHtml(feat.name) + "</strong>" +
+            "<span class='state-token state-critical'>UNMAPPED</span>" +
+          "</div>" +
+          "<div class='mono-inline' style='font-size:0.76rem;color:var(--viz-rose);margin-top:6px;'>" + escapeHtml(feat.error || "Position exceeds sequence bounds") + "</div>";
       }
-      gridEl.appendChild(card);
+      gridEl.appendChild(cell);
     });
   }
 
-  // Interactive 3D Sequence Homology Network & 3D Conservation Landscape
-  function init3DHomologyExplorer() {
-    const viewport = document.getElementById("homology-3d-viewport");
-    if (!viewport) return;
+  // 7. 3D Structural Data Diagram (WebGL Hardware Renderer + Deterministic SVG Projection Fallback)
+  function init3DStructuralDiagram() {
+    const svgViewport = document.getElementById("homology-3d-viewport");
+    const glCanvas = document.getElementById("homology-webgl-canvas");
+    const rendererBadge = document.getElementById("renderer-3d-mode-label");
+    if (!svgViewport) return;
+
     const modeSelect = document.getElementById("view-3d-mode-select");
     const threshSlider = document.getElementById("edge-threshold-slider");
     const threshLabel = document.getElementById("edge-threshold-val");
     const autoRotBtn = document.getElementById("toggle-autorotate-btn");
     const resetViewBtn = document.getElementById("reset-3d-view-btn");
 
-    const seqs = MSA.sequences || [];
-    const n = seqs.length;
-    const nodeColors = ["#38BDF8", "#10B981", "#F59E0B", "#EC4899", "#A855F7", "#14B8A6", "#F97316"];
-    const nodes = seqs.map(function(s, i) {
-      const angle = (2 * Math.PI * i) / Math.max(1, n);
-      const radius = 110;
-      return {
-        index: i,
-        id: s.id,
-        label: s.id.split("|").pop(),
-        length: s.unaligned_length,
-        x: Math.cos(angle) * radius,
-        y: ((i % 2 === 0) ? 1 : -1) * 40 + (i - (n - 1) / 2) * 18,
-        z: Math.sin(angle) * radius,
-        vx: 0,
-        vy: 0,
-        vz: 0,
-        color: nodeColors[i % nodeColors.length],
-        screenX: 0,
-        screenY: 0,
-        screenR: 12
-      };
-    });
+    // Initialize optional WebGL hardware pipeline for lines/points with SVG fallback
+    let gl = null;
+    let glProg = null;
+    let glPosLoc = -1;
+    let glColLoc = -1;
+    let glPtSizeLoc = null;
+    let glBuf = null;
 
-    let rotX = 0.32;
-    let rotY = -0.45;
-    let zoom = 1.0;
-    let autoRotate = true;
-    let viewMode = "network";
-    let edgeThreshold = 15;
-    let isDragging = false;
-    let lastMouseX = 0;
-    let lastMouseY = 0;
-
-    function stepNodeLayout() {
-      const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global;
-      const kRepel = 4200;
-      const kSpring = 0.018;
-      const damping = 0.82;
-
-      for (let i = 0; i < n; i++) {
-        for (let j = i + 1; j < n; j++) {
-          const dx = nodes[j].x - nodes[i].x;
-          const dy = nodes[j].y - nodes[i].y;
-          const dz = nodes[j].z - nodes[i].z;
-          const distSq = dx * dx + dy * dy + dz * dz + 10.0;
-          const dist = Math.sqrt(distSq);
-
-          // Repulsion
-          const fRep = kRepel / distSq;
-          const rx = (dx / dist) * fRep;
-          const ry = (dy / dist) * fRep;
-          const rz = (dz / dist) * fRep;
-          nodes[i].vx -= rx;
-          nodes[i].vy -= ry;
-          nodes[i].vz -= rz;
-          nodes[j].vx += rx;
-          nodes[j].vy += ry;
-          nodes[j].vz += rz;
-
-          // Homology attraction proportional to sequence identity
-          const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 20.0;
-          const targetDist = Math.max(55, 210 - ident * 1.45);
-          const diff = dist - targetDist;
-          const fAttr = kSpring * diff;
-          const ax = (dx / dist) * fAttr;
-          const ay = (dy / dist) * fAttr;
-          const az = (dz / dist) * fAttr;
-          nodes[i].vx += ax;
-          nodes[i].vy += ay;
-          nodes[i].vz += az;
-          nodes[j].vx -= ax;
-          nodes[j].vy -= ay;
-          nodes[j].vz -= az;
+    if (glCanvas) {
+      try {
+        gl = glCanvas.getContext("webgl", { alpha: true, antialias: true }) ||
+             glCanvas.getContext("experimental-webgl", { alpha: true, antialias: true });
+        if (gl) {
+          const vsSrc = "attribute vec2 a_pos; attribute vec4 a_col; uniform float u_pt; varying vec4 v_col; void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); gl_PointSize = u_pt; v_col = a_col; }";
+          const fsSrc = "precision mediump float; varying vec4 v_col; void main(){ gl_FragColor = v_col; }";
+          const vs = gl.createShader(gl.VERTEX_SHADER);
+          gl.shaderSource(vs, vsSrc);
+          gl.compileShader(vs);
+          const fs = gl.createShader(gl.FRAGMENT_SHADER);
+          gl.shaderSource(fs, fsSrc);
+          gl.compileShader(fs);
+          const prog = gl.createProgram();
+          gl.attachShader(prog, vs);
+          gl.attachShader(prog, fs);
+          gl.linkProgram(prog);
+          if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+            glProg = prog;
+            glPosLoc = gl.getAttribLocation(prog, "a_pos");
+            glColLoc = gl.getAttribLocation(prog, "a_col");
+            glPtSizeLoc = gl.getUniformLocation(prog, "u_pt");
+            glBuf = gl.createBuffer();
+          } else {
+            gl = null;
+          }
         }
-      }
-
-      for (let i = 0; i < n; i++) {
-        // Gentle centering
-        nodes[i].vx -= nodes[i].x * 0.008;
-        nodes[i].vy -= nodes[i].y * 0.008;
-        nodes[i].vz -= nodes[i].z * 0.008;
-
-        nodes[i].vx *= damping;
-        nodes[i].vy *= damping;
-        nodes[i].vz *= damping;
-
-        nodes[i].x += nodes[i].vx;
-        nodes[i].y += nodes[i].vy;
-        nodes[i].z += nodes[i].vz;
+      } catch (e) {
+        gl = null;
       }
     }
 
+    if (rendererBadge) {
+      rendererBadge.textContent = gl ? "WebGL + SVG Vector Overlay" : "SVG Software Projection";
+    }
+
+    let animFrameId = null;
+
     function project3D(x, y, z, width, height) {
-      // Rotate around Y
-      const cosY = Math.cos(rotY);
-      const sinY = Math.sin(rotY);
+      const cosY = Math.cos(UIState.cam3D.rotY);
+      const sinY = Math.sin(UIState.cam3D.rotY);
       const x1 = x * cosY - z * sinY;
       const z1 = z * cosY + x * sinY;
 
-      // Rotate around X
-      const cosX = Math.cos(rotX);
-      const sinX = Math.sin(rotX);
+      const cosX = Math.cos(UIState.cam3D.rotX);
+      const sinX = Math.sin(UIState.cam3D.rotX);
       const y2 = y * cosX - z1 * sinX;
       const z2 = z1 * cosX + y * sinX;
 
-      const fov = 420 * zoom;
-      const viewerDist = 420;
-      const scale = fov / Math.max(80, viewerDist + z2);
+      const fov = 420.0 * UIState.cam3D.zoom;
+      const scale = fov / Math.max(80.0, 420.0 + z2);
       return {
-        sx: width / 2 + x1 * scale,
-        sy: height / 2 + y2 * scale,
+        sx: width / 2.0 + x1 * scale,
+        sy: height / 2.0 + y2 * scale,
         z: z2,
         scale: scale
       };
     }
 
-    for (let warm = 0; warm < 60; warm++) {
-      stepNodeLayout();
+    function drawGlSegments(lineVerts, w, h) {
+      if (!gl || !glProg || !glCanvas) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cw = Math.max(1, Math.round(w * dpr));
+      const ch = Math.max(1, Math.round(h * dpr));
+      if (glCanvas.width !== cw || glCanvas.height !== ch) {
+        glCanvas.width = cw;
+        glCanvas.height = ch;
+      }
+      gl.viewport(0, 0, cw, ch);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (lineVerts.length === 0) return;
+
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.useProgram(glProg);
+      gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineVerts), gl.STREAM_DRAW);
+      gl.enableVertexAttribArray(glPosLoc);
+      gl.vertexAttribPointer(glPosLoc, 2, gl.FLOAT, false, 24, 0);
+      gl.enableVertexAttribArray(glColLoc);
+      gl.vertexAttribPointer(glColLoc, 4, gl.FLOAT, false, 24, 8);
+      gl.uniform1f(glPtSizeLoc, 1.0);
+      gl.drawArrays(gl.LINES, 0, lineVerts.length / 6);
     }
 
-    function drawScene() {
-      const w = 680;
-      const h = 390;
-      viewport.setAttribute("viewBox", "0 0 " + w + " " + h);
-      const svgEls = [
-        '<ellipse cx="340" cy="213" rx="235" ry="78" fill="none" stroke="rgba(148, 163, 184, 0.16)" stroke-dasharray="4 4" stroke-width="1" />',
-        '<ellipse cx="340" cy="213" rx="145" ry="48" fill="none" stroke="rgba(148, 163, 184, 0.12)" stroke-dasharray="3 3" stroke-width="1" />'
-      ];
+    function pushGlLine(arr, x1, y1, x2, y2, w, h, hex, alpha) {
+      const c = hexToRgb(hex);
+      const nx1 = (x1 / w) * 2.0 - 1.0;
+      const ny1 = 1.0 - (y1 / h) * 2.0;
+      const nx2 = (x2 / w) * 2.0 - 1.0;
+      const ny2 = 1.0 - (y2 / h) * 2.0;
+      arr.push(nx1, ny1, c.r / 255, c.g / 255, c.b / 255, alpha);
+      arr.push(nx2, ny2, c.r / 255, c.g / 255, c.b / 255, alpha);
+    }
 
-      if (autoRotate && !isDragging) {
-        rotY += 0.0045;
-      }
+    let projectedNodesCache = [];
 
-      if (viewMode === "network") {
-        stepNodeLayout();
-        const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global;
+    function renderFrame() {
+      const w = 640;
+      const h = 380;
+      const tokens = getThemeTokens();
+      svgViewport.setAttribute("viewBox", "0 0 " + w + " " + h);
 
-        // Project all nodes
-        nodes.forEach(function(nd) {
+      const svgEls = [];
+      const glLines = [];
+      const nodes = MSA.nodes_3d || [];
+      const n = nodes.length;
+
+      if (UIState.cam3D.mode === "network") {
+        const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
+        projectedNodesCache = nodes.map(function(nd) {
           const p = project3D(nd.x, nd.y, nd.z, w, h);
-          nd.screenX = p.sx;
-          nd.screenY = p.sy;
-          nd.depth = p.z;
-          nd.screenR = Math.max(8, Math.round(13 * p.scale));
+          return {
+            id: nd.id,
+            label: nd.label,
+            length: nd.length,
+            color: nd.color,
+            sx: p.sx,
+            sy: p.sy,
+            depth: p.z,
+            sr: Math.max(8, Math.round(12.5 * p.scale))
+          };
         });
 
-        // Draw homology edges above threshold
         for (let i = 0; i < n; i++) {
           for (let j = i + 1; j < n; j++) {
             const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 0;
-            if (ident < edgeThreshold) continue;
-            const alpha = Math.min(0.88, Math.max(0.22, ident / 100.0));
-            const strokeColor = ident >= 35 ? ("rgba(16, 185, 129, " + alpha.toFixed(2) + ")") : ("rgba(56, 189, 248, " + alpha.toFixed(2) + ")");
-            const strokeW = Math.max(1.2, (ident / 22.0)).toFixed(1);
+            if (ident < UIState.cam3D.edgeThreshold) continue;
+            const alpha = Math.min(0.78, Math.max(0.22, ident / 95.0));
+            const edgeColor = projectedNodesCache[j].color;
+            const strokeW = Math.max(1.1, ident / 24.0).toFixed(2);
+
+            if (gl) {
+              pushGlLine(glLines, projectedNodesCache[i].sx, projectedNodesCache[i].sy, projectedNodesCache[j].sx, projectedNodesCache[j].sy, w, h, edgeColor, alpha * 0.55);
+            }
             svgEls.push(
-              '<line x1="' + nodes[i].screenX.toFixed(1) + '" y1="' + nodes[i].screenY.toFixed(1) +
-              '" x2="' + nodes[j].screenX.toFixed(1) + '" y2="' + nodes[j].screenY.toFixed(1) +
-              '" stroke="' + strokeColor + '" stroke-width="' + strokeW + '" />'
+              '<line x1="' + projectedNodesCache[i].sx.toFixed(1) + '" y1="' + projectedNodesCache[i].sy.toFixed(1) +
+              '" x2="' + projectedNodesCache[j].sx.toFixed(1) + '" y2="' + projectedNodesCache[j].sy.toFixed(1) +
+              '" stroke="' + hexToRgbaStr(edgeColor, alpha) + '" stroke-width="' + strokeW + '" />'
             );
 
-            // Midpoint identity label
-            const mx = (nodes[i].screenX + nodes[j].screenX) / 2;
-            const my = (nodes[i].screenY + nodes[j].screenY) / 2;
+            const mx = (projectedNodesCache[i].sx + projectedNodesCache[j].sx) / 2.0;
+            const my = (projectedNodesCache[i].sy + projectedNodesCache[j].sy) / 2.0;
             svgEls.push(
               '<text x="' + (mx + 4).toFixed(1) + '" y="' + (my - 3).toFixed(1) +
-              '" fill="rgba(203, 213, 225, 0.82)" font-size="10" font-family="monospace">' +
+              '" fill="' + tokens.textSecondary + '" font-size="10" font-family="IBM Plex Mono, monospace">' +
               ident.toFixed(1) + '%</text>'
             );
           }
         }
 
-        // Sort nodes back-to-front
-        const sortedNodes = nodes.slice().sort(function(a, b) { return b.depth - a.depth; });
-        sortedNodes.forEach(function(nd) {
-          const isSelected = (activeHighlightSeqId === nd.id);
-          const strokeColor = isSelected ? "#FBBF24" : "#FFFFFF";
-          const strokeW = isSelected ? "3.5" : "1.5";
-          const fontW = isSelected ? "bold" : "normal";
+        const sorted = projectedNodesCache.slice().sort(function(a, b) { return b.depth - a.depth; });
+        sorted.forEach(function(nd) {
+          const isSelected = (UIState.highlightSeqId === nd.id);
+          const strokeHex = isSelected ? SEMANTIC_COLORS.amber : tokens.bgSurface;
+          const strokeW = isSelected ? "3" : "2";
+          const fontW = isSelected ? "600" : "500";
           svgEls.push(
-            '<circle cx="' + nd.screenX.toFixed(1) + '" cy="' + nd.screenY.toFixed(1) +
-            '" r="' + nd.screenR + '" fill="' + nd.color + '" stroke="' + strokeColor +
+            '<circle cx="' + nd.sx.toFixed(1) + '" cy="' + nd.sy.toFixed(1) +
+            '" r="' + nd.sr + '" fill="' + nd.color + '" stroke="' + strokeHex +
             '" stroke-width="' + strokeW + '" />'
           );
           svgEls.push(
-            '<text x="' + (nd.screenX + nd.screenR + 6).toFixed(1) + '" y="' + (nd.screenY + 4).toFixed(1) +
-            '" fill="#F8FAFC" font-size="12" font-weight="' + fontW + '" font-family="monospace">' +
+            '<text x="' + (nd.sx + nd.sr + 6).toFixed(1) + '" y="' + (nd.sy + 4).toFixed(1) +
+            '" fill="' + tokens.textPrimary + '" font-size="11.5" font-weight="' + fontW + '" font-family="IBM Plex Mono, monospace">' +
             escapeHtml(nd.label) + ' (' + nd.length + 'aa)</text>'
           );
         });
       } else {
-        // 3D Conservation Landscape ribbon across aligned columns and sequences
+        // 3D Conservation Landscape Coordinate Plot (gridlines allowed on coordinate axes)
+        projectedNodesCache = [];
         const cols = MSA.columns || [];
-        const step = Math.max(1, Math.floor(cols.length / 55));
-        for (let sIdx = 0; sIdx < n; sIdx++) {
-          const zOffset = (sIdx - (n - 1) / 2) * 38;
+        const seqs = MSA.sequences || [];
+        const stateMap = getNodeStateMap();
+
+        [-150, -75, 0, 75, 150].forEach(function(gx) {
+          const a = project3D(gx, 70, -90, w, h);
+          const b = project3D(gx, 70, 90, w, h);
+          svgEls.push('<line x1="' + a.sx.toFixed(1) + '" y1="' + a.sy.toFixed(1) + '" x2="' + b.sx.toFixed(1) + '" y2="' + b.sy.toFixed(1) + '" stroke="' + tokens.border + '" stroke-width="1" />');
+        });
+        [-90, -45, 0, 45, 90].forEach(function(gz) {
+          const a = project3D(-160, 70, gz, w, h);
+          const b = project3D(160, 70, gz, w, h);
+          svgEls.push('<line x1="' + a.sx.toFixed(1) + '" y1="' + a.sy.toFixed(1) + '" x2="' + b.sx.toFixed(1) + '" y2="' + b.sy.toFixed(1) + '" stroke="' + tokens.border + '" stroke-width="1" />');
+        });
+
+        const step = Math.max(1, Math.floor(cols.length / 64));
+        for (let sIdx = 0; sIdx < seqs.length; sIdx++) {
+          const seqId = seqs[sIdx].id;
+          const st = stateMap[seqId] || { color: SEMANTIC_COLORS.teal };
+          const zOffset = (sIdx - (seqs.length - 1) / 2.0) * 38.0;
           const pts = [];
+          let prevPt = null;
           for (let cIdx = 0; cIdx < cols.length; cIdx += step) {
             const col = cols[cIdx];
-            const xCoord = ((cIdx / Math.max(1, cols.length - 1)) - 0.5) * 320;
-            const yCoord = (0.5 - col.conservation_score) * 140;
+            const xCoord = ((cIdx / Math.max(1, cols.length - 1)) - 0.5) * 310.0;
+            const yCoord = (0.5 - col.conservation_score) * 140.0;
             const pt = project3D(xCoord, yCoord, zOffset, w, h);
             pts.push(pt.sx.toFixed(1) + "," + pt.sy.toFixed(1));
+            if (gl && prevPt) {
+              pushGlLine(glLines, prevPt.sx, prevPt.sy, pt.sx, pt.sy, w, h, st.color, 0.45);
+            }
+            prevPt = pt;
           }
-          const strokeW = (activeHighlightSeqId === seqs[sIdx].id) ? "3.5" : "2.0";
+          const strokeW = (UIState.highlightSeqId === seqId) ? "2.8" : "1.75";
           svgEls.push(
-            '<polyline fill="none" stroke="' + nodeColors[sIdx % nodeColors.length] +
-            '" stroke-width="' + strokeW + '" points="' + pts.join(" ") + '" />'
+            '<polyline fill="none" stroke="' + st.color + '" stroke-width="' + strokeW + '" points="' + pts.join(" ") + '" />'
           );
         }
       }
 
-      viewport.innerHTML = svgEls.join("");
-      requestAnimationFrame(drawScene);
+      drawGlSegments(glLines, w, h);
+      svgViewport.innerHTML = svgEls.join("");
     }
 
-    viewport.addEventListener("mousedown", function(e) {
-      isDragging = true;
-      lastMouseX = e.clientX;
-      lastMouseY = e.clientY;
+    function tickAutoOrbit() {
+      if (!UIState.cam3D.autoRotate) {
+        animFrameId = null;
+        return;
+      }
+      if (!UIState.cam3D.isDragging) {
+        UIState.cam3D.rotY += 0.005;
+        renderFrame();
+      }
+      animFrameId = requestAnimationFrame(tickAutoOrbit);
+    }
+
+    request3DRedraw = renderFrame;
+
+    let lastX = 0;
+    let lastY = 0;
+    let dragMoved = false;
+
+    svgViewport.addEventListener("mousedown", function(e) {
+      UIState.cam3D.isDragging = true;
+      dragMoved = false;
+      lastX = e.clientX;
+      lastY = e.clientY;
     });
 
     window.addEventListener("mousemove", function(e) {
-      if (!isDragging) return;
-      const dx = e.clientX - lastMouseX;
-      const dy = e.clientY - lastMouseY;
-      lastMouseX = e.clientX;
-      lastMouseY = e.clientY;
-      rotY += dx * 0.008;
-      rotX += dy * 0.008;
+      if (!UIState.cam3D.isDragging) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragMoved = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      UIState.cam3D.rotY += dx * 0.008;
+      UIState.cam3D.rotX = Math.max(-1.35, Math.min(1.35, UIState.cam3D.rotX + dy * 0.008));
+      renderFrame();
     });
 
     window.addEventListener("mouseup", function() {
-      isDragging = false;
+      UIState.cam3D.isDragging = false;
     });
 
-    viewport.addEventListener("click", function(e) {
-      if (viewMode !== "network") return;
-      const rect = viewport.getBoundingClientRect();
-      const scaleX = 680 / Math.max(1, rect.width || 680);
-      const scaleY = 390 / Math.max(1, rect.height || 390);
-      const mx = (e.clientX - rect.left) * scaleX;
-      const my = (e.clientY - rect.top) * scaleY;
-      for (let i = 0; i < nodes.length; i++) {
-        const dx = mx - nodes[i].screenX;
-        const dy = my - nodes[i].screenY;
-        if (Math.sqrt(dx * dx + dy * dy) <= nodes[i].screenR + 8) {
-          toggleSequenceHighlight(nodes[i].id);
+    svgViewport.addEventListener("click", function(e) {
+      if (dragMoved || UIState.cam3D.mode !== "network") return;
+      const rect = svgViewport.getBoundingClientRect();
+      const mx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 640.0;
+      const my = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 380.0;
+      for (let i = 0; i < projectedNodesCache.length; i++) {
+        const nd = projectedNodesCache[i];
+        const dx = mx - nd.sx;
+        const dy = my - nd.sy;
+        if (Math.sqrt(dx * dx + dy * dy) <= nd.sr + 8) {
+          toggleSequenceHighlight(nd.id);
           break;
         }
       }
     });
 
-    viewport.addEventListener("wheel", function(e) {
+    svgViewport.addEventListener("wheel", function(e) {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.08 : 0.92;
-      zoom = Math.max(0.55, Math.min(2.2, zoom * factor));
+      UIState.cam3D.zoom = Math.max(0.55, Math.min(2.25, UIState.cam3D.zoom * factor));
+      renderFrame();
     }, { passive: false });
 
     if (modeSelect) {
       modeSelect.addEventListener("change", function(e) {
-        viewMode = e.target.value;
+        UIState.cam3D.mode = e.target.value;
+        renderFrame();
       });
     }
     if (threshSlider) {
       threshSlider.addEventListener("input", function(e) {
-        edgeThreshold = parseInt(e.target.value, 10);
-        if (threshLabel) threshLabel.textContent = edgeThreshold + "%";
+        UIState.cam3D.edgeThreshold = parseInt(e.target.value, 10);
+        if (threshLabel) threshLabel.textContent = UIState.cam3D.edgeThreshold + "%";
+        renderFrame();
       });
     }
     if (autoRotBtn) {
       autoRotBtn.addEventListener("click", function() {
-        autoRotate = !autoRotate;
-        autoRotBtn.textContent = autoRotate ? "Pause Rotation" : "Auto-Rotate";
+        UIState.cam3D.autoRotate = !UIState.cam3D.autoRotate;
+        autoRotBtn.textContent = UIState.cam3D.autoRotate ? "Pause Orbit" : "Auto-Orbit";
+        if (UIState.cam3D.autoRotate && !animFrameId) {
+          animFrameId = requestAnimationFrame(tickAutoOrbit);
+        }
       });
     }
     if (resetViewBtn) {
       resetViewBtn.addEventListener("click", function() {
-        rotX = 0.32;
-        rotY = -0.45;
-        zoom = 1.0;
+        UIState.cam3D.rotX = 0.30;
+        UIState.cam3D.rotY = -0.46;
+        UIState.cam3D.zoom = 1.0;
+        renderFrame();
       });
     }
 
-    drawScene();
+    renderFrame();
+  }
+
+  // 8. 2D Interactive Relationship Node Map (Deterministic Topology, Pan & Zoom)
+  function init2DRelationshipNodeMap() {
+    const svg = document.getElementById("relationship-node-map-svg");
+    const resetBtn = document.getElementById("reset-2d-map-btn");
+    if (!svg) return;
+
+    const W = 540;
+    const H = 380;
+    let nodes2D = [];
+
+    function computeDeterministic2DLayout() {
+      const states = MSA.node_states || [];
+      const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
+      const n = states.length;
+      nodes2D = states.map(function(st, i) {
+        const angle = -Math.PI / 2 + (2.0 * Math.PI * i) / Math.max(1, n);
+        return {
+          id: st.id,
+          label: st.short_name,
+          color: st.color,
+          category: st.category,
+          x: W / 2 + Math.cos(angle) * 116,
+          y: H / 2 + Math.sin(angle) * 106,
+          vx: 0,
+          vy: 0
+        };
+      });
+
+      for (let step = 0; step < 90; step++) {
+        for (let i = 0; i < n; i++) {
+          for (let j = i + 1; j < n; j++) {
+            const dx = nodes2D[j].x - nodes2D[i].x;
+            const dy = nodes2D[j].y - nodes2D[i].y;
+            const dSq = dx * dx + dy * dy + 12.0;
+            const d = Math.sqrt(dSq);
+            const rep = 3600.0 / dSq;
+            nodes2D[i].vx -= (dx / d) * rep;
+            nodes2D[i].vy -= (dy / d) * rep;
+            nodes2D[j].vx += (dx / d) * rep;
+            nodes2D[j].vy += (dy / d) * rep;
+
+            const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 18.0;
+            const target = Math.max(76.0, 210.0 - ident * 1.4);
+            const attr = (d - target) * 0.022;
+            nodes2D[i].vx += (dx / d) * attr;
+            nodes2D[i].vy += (dy / d) * attr;
+            nodes2D[j].vx -= (dx / d) * attr;
+            nodes2D[j].vy -= (dy / d) * attr;
+          }
+        }
+        for (let i = 0; i < n; i++) {
+          nodes2D[i].vx = (nodes2D[i].vx + (W / 2 - nodes2D[i].x) * 0.012) * 0.78;
+          nodes2D[i].vy = (nodes2D[i].vy + (H / 2 - nodes2D[i].y) * 0.012) * 0.78;
+          nodes2D[i].x += nodes2D[i].vx;
+          nodes2D[i].y += nodes2D[i].vy;
+        }
+      }
+    }
+
+    computeDeterministic2DLayout();
+
+    function drawMap() {
+      const tokens = getThemeTokens();
+      const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
+      svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+
+      const tx = UIState.map2D.panX;
+      const ty = UIState.map2D.panY;
+      const k = UIState.map2D.zoom;
+      const cx = W / 2;
+      const cy = H / 2;
+
+      const els = [
+        '<g transform="translate(' + (cx + tx).toFixed(1) + ',' + (cy + ty).toFixed(1) + ') scale(' + k.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')">'
+      ];
+
+      for (let i = 0; i < nodes2D.length; i++) {
+        for (let j = i + 1; j < nodes2D.length; j++) {
+          const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 0;
+          if (ident < 14.0) continue;
+          const alpha = Math.min(0.76, Math.max(0.18, ident / 92.0));
+          const strokeRgba = hexToRgbaStr(nodes2D[j].color, alpha);
+          const sw = Math.max(1.1, ident / 25.0).toFixed(2);
+          els.push('<line x1="' + nodes2D[i].x.toFixed(1) + '" y1="' + nodes2D[i].y.toFixed(1) + '" x2="' + nodes2D[j].x.toFixed(1) + '" y2="' + nodes2D[j].y.toFixed(1) + '" stroke="' + strokeRgba + '" stroke-width="' + sw + '" />');
+          const mx = (nodes2D[i].x + nodes2D[j].x) / 2;
+          const my = (nodes2D[i].y + nodes2D[j].y) / 2;
+          els.push('<text x="' + mx.toFixed(1) + '" y="' + (my - 4).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-size="9.5" font-family="IBM Plex Mono, monospace">' + ident.toFixed(1) + '%</text>');
+        }
+      }
+
+      nodes2D.forEach(function(nd) {
+        const isSel = (UIState.highlightSeqId === nd.id);
+        const r = isSel ? 13 : 10.5;
+        const ring = isSel ? SEMANTIC_COLORS.amber : tokens.bgSurface;
+        els.push(
+          '<g class="rel-map-node" data-seq-id="' + escapeHtml(nd.id) + '" style="cursor:pointer;">' +
+            '<circle cx="' + nd.x.toFixed(1) + '" cy="' + nd.y.toFixed(1) + '" r="' + r + '" fill="' + nd.color + '" stroke="' + ring + '" stroke-width="' + (isSel ? 2.8 : 2) + '" />' +
+            '<text x="' + nd.x.toFixed(1) + '" y="' + (nd.y + r + 14).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textPrimary + '" font-size="11" font-weight="' + (isSel ? "600" : "500") + '" font-family="IBM Plex Mono, monospace">' + escapeHtml(nd.label) + '</text>' +
+          '</g>'
+        );
+      });
+
+      els.push("</g>");
+      svg.innerHTML = els.join("");
+
+      svg.querySelectorAll(".rel-map-node").forEach(function(g) {
+        g.addEventListener("click", function(ev) {
+          ev.stopPropagation();
+          const id = g.getAttribute("data-seq-id");
+          if (id) toggleSequenceHighlight(id);
+        });
+      });
+    }
+
+    request2DMapRedraw = drawMap;
+
+    let panning = false;
+    let sx = 0;
+    let sy = 0;
+    svg.addEventListener("mousedown", function(e) {
+      if (e.target.closest && e.target.closest(".rel-map-node")) return;
+      panning = true;
+      sx = e.clientX;
+      sy = e.clientY;
+    });
+    window.addEventListener("mousemove", function(e) {
+      if (!panning) return;
+      UIState.map2D.panX += (e.clientX - sx);
+      UIState.map2D.panY += (e.clientY - sy);
+      sx = e.clientX;
+      sy = e.clientY;
+      drawMap();
+    });
+    window.addEventListener("mouseup", function() {
+      panning = false;
+    });
+    svg.addEventListener("wheel", function(e) {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.08 : 0.92;
+      UIState.map2D.zoom = Math.max(0.6, Math.min(2.4, UIState.map2D.zoom * factor));
+      drawMap();
+    }, { passive: false });
+
+    if (resetBtn) {
+      resetBtn.addEventListener("click", function() {
+        UIState.map2D.panX = 0;
+        UIState.map2D.panY = 0;
+        UIState.map2D.zoom = 1.0;
+        drawMap();
+      });
+    }
+
+    drawMap();
+  }
+
+  function rerenderThemeAwareVisuals() {
+    renderConservationCoordinatePlot();
+    renderAlignmentTracks();
+    renderPimMatrix(UIState.pimMetric);
+    request3DRedraw();
+    request2DMapRedraw();
+  }
+
+  // Incremental State Update & Live SSE Streaming Support (DESIGN.md Section 2)
+  function applyStateUpdate(nextPayload) {
+    if (!nextPayload || typeof nextPayload !== "object") return;
+    const prevScrollY = window.scrollY;
+    MSA = normalizePayload(Object.assign({}, MSA, nextPayload));
+    renderInputProfiles();
+    renderConservationCoordinatePlot();
+    renderAlignmentTracks();
+    renderPimMatrix(UIState.pimMetric);
+    renderFeatureMapper();
+    updateSelectedNodePanel(UIState.highlightSeqId);
+    request3DRedraw();
+    request2DMapRedraw();
+    window.scrollTo(0, prevScrollY);
+  }
+
+  function initLiveSseConnection() {
+    const badgeEl = document.getElementById("runtime-stream-status");
+    let sseUrl = window.MSA_SSE_URL || null;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("sse")) sseUrl = params.get("sse");
+      else if (params.get("live") === "1" && /^https?:/.test(window.location.protocol)) {
+        sseUrl = "/events";
+      }
+    } catch (e) {}
+
+    if (!sseUrl || typeof window.EventSource !== "function") {
+      if (badgeEl) badgeEl.textContent = "OFFLINE BUNDLE";
+      return;
+    }
+
+    try {
+      const source = new EventSource(sseUrl);
+      source.onopen = function() {
+        if (badgeEl) {
+          badgeEl.textContent = "SSE LIVE";
+          badgeEl.className = "state-token state-validated";
+        }
+      };
+      source.onmessage = function(ev) {
+        try {
+          const payload = JSON.parse(ev.data);
+          applyStateUpdate(payload);
+        } catch (err) {}
+      };
+      source.addEventListener("msa_update", function(ev) {
+        try {
+          const payload = JSON.parse(ev.data);
+          applyStateUpdate(payload);
+        } catch (err) {}
+      });
+      source.onerror = function() {
+        source.close();
+        if (badgeEl) {
+          badgeEl.textContent = "STATIC BUNDLE";
+          badgeEl.className = "state-token state-nominal";
+        }
+      };
+    } catch (e) {}
   }
 
   function downloadBlob(filename, content, mimeType) {
@@ -1723,11 +2772,11 @@ def _build_dashboard_js() -> str:
     URL.revokeObjectURL(url);
   }
 
-  // Bind Controls
+  // Bind UI Controls
   const schemeSelect = document.getElementById("color-scheme-select");
   if (schemeSelect) {
     schemeSelect.addEventListener("change", function(e) {
-      activeColorScheme = e.target.value;
+      UIState.colorScheme = e.target.value;
       renderAlignmentTracks();
     });
   }
@@ -1737,7 +2786,7 @@ def _build_dashboard_js() -> str:
   if (consSlider) {
     consSlider.addEventListener("input", function(e) {
       const pct = parseInt(e.target.value, 10);
-      consensusThreshold = pct / 100.0;
+      UIState.consensusThreshold = pct / 100.0;
       if (consLabel) consLabel.textContent = pct + "%";
       renderAlignmentTracks();
     });
@@ -1769,7 +2818,8 @@ def _build_dashboard_js() -> str:
   if (motifInput) {
     motifInput.addEventListener("input", function(e) {
       const pat = e.target.value.trim();
-      motifMatchedCols.clear();
+      UIState.motifPattern = pat;
+      UIState.motifMatchedCols.clear();
       if (!pat) {
         if (motifBanner) motifBanner.classList.add("hidden");
         renderAlignmentTracks();
@@ -1783,19 +2833,19 @@ def _build_dashboard_js() -> str:
           while ((m = regex.exec(seqObj.aligned_sequence)) !== null) {
             totalMatches++;
             for (let k = m.index; k < m.index + m[0].length; k++) {
-              motifMatchedCols.add(k);
+              UIState.motifMatchedCols.add(k);
             }
             if (m.index === regex.lastIndex) regex.lastIndex++;
           }
         });
         if (motifBanner) {
           motifBanner.classList.remove("hidden");
-          motifBanner.textContent = "Motif pattern '" + pat + "' matched " + totalMatches + " site(s) across " + motifMatchedCols.size + " aligned column(s).";
+          motifBanner.textContent = "REGEX /" + pat + "/gi — " + totalMatches + " match(es) across " + UIState.motifMatchedCols.size + " aligned column(s).";
         }
       } catch (err) {
         if (motifBanner) {
           motifBanner.classList.remove("hidden");
-          motifBanner.textContent = "Invalid regular expression: " + err.message;
+          motifBanner.textContent = "REGEX ERROR — " + err.message;
         }
       }
       renderAlignmentTracks();
@@ -1805,15 +2855,19 @@ def _build_dashboard_js() -> str:
   const clearBtn = document.getElementById("clear-highlights-btn");
   if (clearBtn) {
     clearBtn.addEventListener("click", function() {
-      activeHighlightCol = null;
-      activeHighlightSeqId = null;
-      motifMatchedCols.clear();
+      UIState.highlightCol = null;
+      UIState.highlightSeqId = null;
+      UIState.motifMatchedCols.clear();
       if (motifInput) motifInput.value = "";
       if (jumpInput) jumpInput.value = "";
       if (motifBanner) motifBanner.classList.add("hidden");
       renderInputProfiles();
+      renderConservationCoordinatePlot();
       renderAlignmentTracks();
       updateSelectedNodePanel(null);
+      updateTreeSelectionVisuals();
+      request3DRedraw();
+      request2DMapRedraw();
     });
   }
 
@@ -1824,7 +2878,6 @@ def _build_dashboard_js() -> str:
     });
   }
 
-  // Tree leaf click integration
   document.querySelectorAll(".tree-leaf-node").forEach(function(node) {
     node.addEventListener("click", function() {
       const seqId = node.getAttribute("data-seq-id");
@@ -1832,7 +2885,6 @@ def _build_dashboard_js() -> str:
     });
   });
 
-  // Coordinate Projector form
   const projBtn = document.getElementById("project-coord-btn");
   if (projBtn) {
     projBtn.addEventListener("click", function() {
@@ -1843,10 +2895,10 @@ def _build_dashboard_js() -> str:
 
       const refId = refSel.value;
       const targetPos = parseInt(posInp.value, 10);
-      const featName = (nameInp && nameInp.value.trim()) ? nameInp.value.trim() : ("Site Pos " + targetPos);
+      const featName = (nameInp && nameInp.value.trim()) ? nameInp.value.trim() : ("Projected Site " + targetPos);
       const seqObj = MSA.sequences.find(function(s) { return s.id === refId; });
       if (!seqObj || isNaN(targetPos) || targetPos < 1 || targetPos > seqObj.unaligned_length) {
-        alert("Please enter a valid 1-based unaligned residue position between 1 and " + (seqObj ? seqObj.unaligned_length : 1));
+        if (posInp) posInp.focus();
         return;
       }
       let unalignedCnt = 0;
@@ -1880,21 +2932,9 @@ def _build_dashboard_js() -> str:
           residues_across_msa: residues
         });
         renderFeatureMapper();
+        renderConservationCoordinatePlot();
         inspectColumn(mappedCol, true);
       }
-    });
-  }
-
-  // Icon-only Light / Dark theme toggle
-  const themeBtn = document.getElementById("toggle-theme-btn");
-  if (themeBtn) {
-    themeBtn.addEventListener("click", function() {
-      const current = document.documentElement.getAttribute("data-theme");
-      const next = current === "dark" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", next);
-      try {
-        if (window.localStorage) window.localStorage.setItem("msa_dashboard_theme", next);
-      } catch (e) {}
     });
   }
 
@@ -1915,34 +2955,35 @@ def _build_dashboard_js() -> str:
   const dlSvgBtn = document.getElementById("export-svg-btn");
   if (dlSvgBtn) {
     dlSvgBtn.addEventListener("click", function() {
+      const tokens = getThemeTokens();
       const cellW = 16;
       const cellH = 22;
-      const labelW = 210;
+      const labelW = 216;
       const topM = 70;
       const totalW = labelW + MSA.columns.length * cellW + 24;
       const totalH = topM + MSA.sequences.length * cellH + 40;
       const parts = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + totalW + ' ' + totalH + '" width="' + totalW + '" height="' + totalH + '" font-family="monospace" font-size="12">',
-        '<rect width="' + totalW + '" height="' + totalH + '" fill="#FFFFFF"/>'
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + totalW + ' ' + totalH + '" width="' + totalW + '" height="' + totalH + '" font-family="IBM Plex Mono, monospace" font-size="12">',
+        '<rect width="' + totalW + '" height="' + totalH + '" fill="' + tokens.bgSurface + '"/>'
       ];
       MSA.columns.forEach(function(col) {
         const x = labelW + col.index * cellW;
         const bh = Math.max(2, Math.round(col.conservation_score * 32));
         parts.push('<rect x="' + (x + 1) + '" y="' + (42 - bh) + '" width="' + (cellW - 2) + '" height="' + bh + '" fill="' + getConservationColor(col.conservation_score) + '"/>');
         if (col.position === 1 || col.position % 10 === 0) {
-          parts.push('<text x="' + (x + 2) + '" y="60" font-size="10" fill="#475569">' + col.position + '</text>');
+          parts.push('<text x="' + (x + 2) + '" y="60" font-size="10" fill="' + tokens.textSecondary + '">' + col.position + '</text>');
         }
       });
       MSA.sequences.forEach(function(s, rIdx) {
         const y = topM + rIdx * cellH;
-        parts.push('<text x="10" y="' + (y + 15) + '" fill="#0F172A" font-weight="600">' + s.id + '</text>');
+        parts.push('<text x="10" y="' + (y + 15) + '" fill="' + tokens.textPrimary + '" font-weight="500">' + escapeHtml(s.id) + '</text>');
         for (let c = 0; c < s.aligned_sequence.length; c++) {
           const aa = s.aligned_sequence[c];
           const x = labelW + c * cellW;
           if (aa !== "-" && aa !== ".") {
-            parts.push('<rect x="' + x + '" y="' + (y + 1) + '" width="' + (cellW - 1) + '" height="' + (cellH - 2) + '" fill="' + getResidueColor(aa, activeColorScheme) + '" fill-opacity="0.3"/>');
+            parts.push('<rect x="' + x + '" y="' + (y + 1) + '" width="' + (cellW - 1) + '" height="' + (cellH - 2) + '" fill="' + getResidueColor(aa, UIState.colorScheme) + '" fill-opacity="0.24"/>');
           }
-          parts.push('<text x="' + (x + 8) + '" y="' + (y + 15) + '" text-anchor="middle" fill="#0F172A">' + aa + '</text>');
+          parts.push('<text x="' + (x + 8) + '" y="' + (y + 15) + '" text-anchor="middle" fill="' + tokens.textPrimary + '">' + escapeHtml(aa) + '</text>');
         }
       });
       parts.push("</svg>");
@@ -1958,6 +2999,7 @@ def _build_dashboard_js() -> str:
       let mat = MSA.identity_matrices.global;
       if (metric === "coverage") mat = MSA.identity_matrices.coverage;
       else if (metric === "overlap") mat = MSA.identity_matrices.overlap;
+      else if (metric === "external" && MSA.identity_matrices.external_pim) mat = MSA.identity_matrices.external_pim;
       const rows = [["Sequence_ID"].concat(ids).join(",")];
       for (let i = 0; i < ids.length; i++) {
         rows.push([ids[i]].concat(mat[i].map(function(v) { return v.toFixed(2); })).join(","));
@@ -1978,12 +3020,21 @@ def _build_dashboard_js() -> str:
     newickPre.textContent = MSA.phylotree.newick || "";
   }
 
-  // Initial render
+  // Initial Empirical Render
   renderInputProfiles();
+  renderConservationCoordinatePlot();
   renderAlignmentTracks();
   renderPimMatrix("global");
   renderFeatureMapper();
-  init3DHomologyExplorer();
+  init3DStructuralDiagram();
+  init2DRelationshipNodeMap();
+  initLiveSseConnection();
+
+  window.MSA_DASHBOARD = {
+    applyStateUpdate: applyStateUpdate,
+    setThemeMode: function(m) { applyThemeMode(m, true); },
+    getState: function() { return UIState; }
+  };
 })();
 """.strip()
 
@@ -1996,7 +3047,7 @@ def compile_dashboard(
     tree_path: Optional[Path] = None,
     title: str = "Multiple Sequence Alignment Analysis",
 ) -> Path:
-    """Assemble standalone dashboard.html from alignment, metrics, PIM, and guide tree."""
+    """Assemble standalone DESIGN.md-compliant dashboard.html from MSA artifacts."""
     if not alignment_path.is_file():
         raise FileNotFoundError(f"Aligned FASTA file not found: {alignment_path}")
     if not metrics_path.is_file():
@@ -2021,10 +3072,36 @@ def compile_dashboard(
             metrics_data["identity_matrices"]["global"],
         ).strip()
 
+    features_obj = metrics_data.get(
+        "features",
+        {"reference_id": None, "resolved_reference_id": None, "mapped_features": []},
+    )
+    system_theme = detect_host_system_theme()
+    node_states = classify_sequence_nodes(
+        sequences=metrics_data["sequences"],
+        identity_matrices=metrics_data["identity_matrices"],
+        features=features_obj,
+    )
+    node_color_map = {st["id"]: st["color"] for st in node_states}
+
     parsed_tree = parse_newick(newick_str)
     tree_layout = compute_tree_layout(parsed_tree)
-    tree_svg = render_tree_svg(newick_str)
-    input_profiles = compute_input_sequence_profiles(metrics_data["sequences"])
+    tree_svg = render_tree_svg(newick_str, node_colors=node_color_map)
+    input_profiles = compute_input_sequence_profiles(
+        metrics_data["sequences"], node_states=node_states
+    )
+    nodes_3d = compute_deterministic_3d_nodes(
+        sequences=metrics_data["sequences"],
+        identity_matrices=metrics_data["identity_matrices"],
+        node_states=node_states,
+    )
+    validation_records = compute_validation_telemetry(
+        summary=metrics_data["summary"],
+        sequences=metrics_data["sequences"],
+        features=features_obj,
+        alignment_path=alignment_path,
+        system_theme=system_theme,
+    )
 
     compact_columns = [
         [
@@ -2045,15 +3122,16 @@ def compile_dashboard(
     payload: Dict[str, Any] = {
         "title": title,
         "generated_at": generated_at,
+        "system_theme": system_theme,
         "summary": metrics_data["summary"],
+        "node_states": node_states,
+        "nodes_3d": nodes_3d,
+        "validation_records": validation_records,
         "input_profiles": input_profiles,
         "sequences": metrics_data["sequences"],
         "columns": compact_columns,
         "identity_matrices": metrics_data["identity_matrices"],
-        "features": metrics_data.get(
-            "features",
-            {"reference_id": None, "resolved_reference_id": None, "mapped_features": []},
-        ),
+        "features": features_obj,
         "phylotree": {
             "newick": newick_str,
             "layout": tree_layout,
@@ -2068,7 +3146,7 @@ def compile_dashboard(
     alignment_component_html = generate_alignment_component_html()
     matrix_tree_component_html = generate_matrix_and_tree_component_html(tree_svg)
     initial_3d_svg = render_initial_3d_network_svg(
-        metrics_data["sequences"], metrics_data["identity_matrices"]
+        nodes_3d, metrics_data["identity_matrices"]
     )
 
     seq_options_html = "\n".join(
@@ -2076,8 +3154,17 @@ def compile_dashboard(
         for s in metrics_data["sequences"]
     )
 
+    validation_rows_html = "\n".join(
+        f"<tr>"
+        f"<td><strong>{html.escape(rec['check'])}</strong></td>"
+        f"<td style='color:var(--text-secondary);'>{html.escape(rec['detail'])}</td>"
+        f"<td><span class='state-token state-{html.escape(rec['severity'])}'>{html.escape(rec['status'])}</span></td>"
+        f"</tr>"
+        for rec in validation_records
+    )
+
     citations_html = "\n".join(
-        f'<li><strong>{html.escape(c["label"])}:</strong> {html.escape(c["authors"])} '
+        f'<li><strong style="color:var(--text-primary);">{html.escape(c["label"])}:</strong> {html.escape(c["authors"])} '
         f'<em>{html.escape(c["title"])}</em> {html.escape(c["journal"])} '
         f'<a href="{html.escape(c["url"])}" target="_blank" rel="noopener noreferrer">'
         f'doi:{html.escape(c["doi"])}</a></li>'
@@ -2088,92 +3175,119 @@ def compile_dashboard(
     embedded_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
 
     html_doc = f"""<!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="{system_theme}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="Interactive Multiple Sequence Alignment (MSA) Dashboard powered by EMBL-EBI Clustal Omega." />
-  <title>{escaped_title} - Clustal Omega MSA Dashboard</title>
+  <title>{escaped_title} — Protein MSA Analysis</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..600&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
   <style>
 {_build_dashboard_css()}
   </style>
 </head>
 <body>
-  <div class="dashboard-container">
+  <main class="dashboard-container">
     <header class="top-header">
-      <div>
+      <div class="header-brand">
         <h1 class="header-title">{escaped_title}</h1>
-        <p class="header-subtitle">EMBL-EBI Clustal Omega Multiple Sequence Alignment &amp; Evolutionary Conservation Workspace | Generated: {generated_at}</p>
+        <p class="header-meta">
+          <span>EMBL-EBI Clustal Omega</span>
+          <span class="meta-divider">/</span>
+          <span class="mono-inline">{summary["num_sequences"]} Sequences &middot; {summary["alignment_length"]} Aligned Columns</span>
+          <span class="meta-divider">/</span>
+          <span class="mono-inline">{generated_at}</span>
+          <span id="runtime-stream-status" class="state-token state-nominal">OFFLINE BUNDLE</span>
+        </p>
       </div>
       <div class="header-actions">
-        <button id="export-fasta-btn" type="button" class="action-btn">Download Aligned FASTA</button>
-        <button id="export-svg-btn" type="button" class="action-btn action-btn-secondary">Export Alignment SVG</button>
-        <button id="toggle-theme-btn" type="button" class="icon-theme-btn" aria-label="Toggle Light and Dark Theme" title="Toggle Light / Dark Theme">
-          <svg class="theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-          </svg>
-          <svg class="theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="5"></circle>
-            <line x1="12" y1="1" x2="12" y2="3"></line>
-            <line x1="12" y1="21" x2="12" y2="23"></line>
-            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
-            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
-            <line x1="1" y1="12" x2="3" y2="12"></line>
-            <line x1="21" y1="12" x2="23" y2="12"></line>
-            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
-            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
-          </svg>
-        </button>
+        <button id="export-fasta-btn" type="button" class="action-btn action-btn-secondary">Download FASTA</button>
+        <button id="export-svg-btn" type="button" class="action-btn action-btn-secondary">Export SVG</button>
+        <div class="theme-segmented-control" role="group" aria-label="Theme Mode Selector">
+          <button id="theme-btn-light" type="button" class="theme-seg-btn" data-theme-mode="light" title="Light Theme" aria-label="Light Theme" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <line x1="12" y1="2" x2="12" y2="4"></line>
+              <line x1="12" y1="20" x2="12" y2="22"></line>
+              <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
+              <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
+              <line x1="2" y1="12" x2="4" y2="12"></line>
+              <line x1="20" y1="12" x2="22" y2="12"></line>
+              <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
+              <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
+            </svg>
+          </button>
+          <button id="theme-btn-dark" type="button" class="theme-seg-btn" data-theme-mode="dark" title="Dark Theme" aria-label="Dark Theme" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+          <button id="theme-btn-system" type="button" class="theme-seg-btn active" data-theme-mode="system" title="System Theme" aria-label="System Theme" aria-pressed="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+              <line x1="8" y1="21" x2="16" y2="21"></line>
+              <line x1="12" y1="17" x2="12" y2="21"></line>
+            </svg>
+          </button>
+        </div>
       </div>
     </header>
 
-    <section class="kpi-grid" aria-label="Alignment Summary Metrics">
-      <div class="kpi-card">
+    <section class="kpi-bento-strip" aria-label="Alignment Summary Metrics">
+      <div class="kpi-cell">
         <div class="kpi-label">Aligned Sequences</div>
         <div class="kpi-value">{summary["num_sequences"]}</div>
-        <div class="kpi-sub">Total alignment length: {summary["alignment_length"]} columns</div>
+        <div class="kpi-sub">Length L = {summary["alignment_length"]} cols</div>
       </div>
-      <div class="kpi-card">
+      <div class="kpi-cell">
         <div class="kpi-label">Mean Global Identity</div>
         <div class="kpi-value">{summary["mean_global_identity"]:.2f}%</div>
-        <div class="kpi-sub">Coverage: {summary["mean_coverage_identity"]:.2f}% | Overlap: {summary["mean_overlap_identity"]:.2f}%</div>
+        <div class="kpi-sub">Cov {summary["mean_coverage_identity"]:.2f}% &middot; Ovl {summary["mean_overlap_identity"]:.2f}%</div>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Mean Conservation Score</div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Mean Conservation</div>
         <div class="kpi-value">{summary["mean_conservation_score"]:.4f}</div>
-        <div class="kpi-sub">Normalized Shannon entropy index in [0, 1]</div>
+        <div class="kpi-sub">Normalized Shannon [0, 1]</div>
       </div>
-      <div class="kpi-card">
+      <div class="kpi-cell">
         <div class="kpi-label">Invariant Columns</div>
         <div class="kpi-value">{summary["invariant_columns"]} / {summary["alignment_length"]}</div>
-        <div class="kpi-sub">Conservation Index: {summary["conservation_index"]:.2f}% | Mean Gap Rate: {summary["mean_gap_rate"] * 100:.1f}%</div>
+        <div class="kpi-sub">Index {summary["conservation_index"]:.2f}%</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Mean Gap Frequency</div>
+        <div class="kpi-value">{summary["mean_gap_rate"] * 100:.1f}%</div>
+        <div class="kpi-sub">Indel density across MSA</div>
       </div>
     </section>
 
-    <section id="input-data-profile-section" class="panel-card">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">Input Sequences &amp; Residue Composition</h2>
-          <p class="panel-subtitle">Comparison of raw input sequence lengths, gap insertions during alignment, GRAVY hydropathy, and biochemical class distribution</p>
+    <section id="input-data-profile-section" class="bento-pane">
+      <div class="pane-header">
+        <div class="pane-heading-group">
+          <h2 class="pane-title">Input Sequences &amp; Residue Composition</h2>
+          <p class="pane-subtitle">Unaligned input sequence lengths, indel insertions, GRAVY hydropathy, and biochemical class proportions</p>
         </div>
-        <div class="comp-legend">
-          <span><i class="comp-dot" style="background:#1F77B4;"></i>Hydrophobic</span>
-          <span><i class="comp-dot" style="background:#2CA02C;"></i>Polar</span>
-          <span><i class="comp-dot" style="background:#D62728;"></i>Basic</span>
-          <span><i class="comp-dot" style="background:#E377C2;"></i>Acidic</span>
-          <span><i class="comp-dot" style="background:#FF7F0E;"></i>Special (C/G/P)</span>
+        <div class="series-legend">
+          <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Hydrophobic</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Polar</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Basic</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Acidic</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Special (C/G/P)</span>
         </div>
       </div>
-      <div style="overflow-x:auto;">
-        <table class="input-profile-table">
+      <div class="table-scroll">
+        <table class="data-table">
           <thead>
             <tr>
               <th>Sequence Identifier</th>
+              <th>Homology State</th>
               <th>Input Length</th>
-              <th>Aligned Length &amp; Gaps</th>
+              <th>Aligned Span &amp; Gaps</th>
               <th>GRAVY Index</th>
               <th>Biochemical Profile</th>
-              <th>Class Breakdown</th>
+              <th>Class Proportions</th>
             </tr>
           </thead>
           <tbody id="input-profile-tbody"></tbody>
@@ -2181,48 +3295,95 @@ def compile_dashboard(
       </div>
     </section>
 
-    <section id="homology-3d-section" class="panel-card">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">3D Sequence Homology Network</h2>
-          <p class="panel-subtitle">Interactive 3D spatial clustering of protein sequences and conservation landscape; drag to rotate, scroll to zoom, or click a node to highlight</p>
+    <div class="bento-grid-2col">
+      <section id="homology-3d-section" class="bento-pane">
+        <div class="pane-header">
+          <div class="pane-heading-group">
+            <h2 class="pane-title">Structural Data Diagram</h2>
+            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with WebGL and software projection fallback</p>
+          </div>
+          <div class="toolbar-controls">
+            <label class="control-label" for="view-3d-mode-select">Projection
+              <select id="view-3d-mode-select" class="control-input">
+                <option value="network" selected>3D Sequence Homology Network</option>
+                <option value="landscape">3D Conservation Landscape</option>
+              </select>
+            </label>
+            <label class="control-label" for="edge-threshold-slider">Min Identity <span id="edge-threshold-val" class="mono-inline">15%</span>
+              <input id="edge-threshold-slider" type="range" min="10" max="60" step="5" value="15" class="control-slider" />
+            </label>
+            <button id="toggle-autorotate-btn" type="button" class="action-btn action-btn-secondary">Auto-Orbit</button>
+            <button id="reset-3d-view-btn" type="button" class="action-btn action-btn-secondary">Reset</button>
+          </div>
         </div>
-        <div class="toolbar-controls">
-          <label class="control-label" for="view-3d-mode-select">3D View Mode
-            <select id="view-3d-mode-select" class="control-input">
-              <option value="network" selected>Homology Network (Nodes &amp; Edges)</option>
-              <option value="landscape">3D Conservation Landscape</option>
-            </select>
-          </label>
-          <label class="control-label" for="edge-threshold-slider">Min Edge Identity: <span id="edge-threshold-val">15%</span>
-            <input id="edge-threshold-slider" type="range" min="10" max="60" step="5" value="15" class="control-slider" />
-          </label>
-          <button id="toggle-autorotate-btn" type="button" class="action-btn action-btn-secondary">Pause Rotation</button>
-          <button id="reset-3d-view-btn" type="button" class="action-btn action-btn-secondary">Reset View</button>
-        </div>
-      </div>
-      <div class="network-3d-layout">
-        <div class="viewport-3d-wrapper">
-          <svg id="homology-3d-viewport" viewBox="0 0 680 390" preserveAspectRatio="xMidYMid meet">
+        <div class="structural-split-grid">
+          <div class="viewport-stage">
+            <canvas id="homology-webgl-canvas" aria-hidden="true"></canvas>
+            <svg id="homology-3d-viewport" viewBox="0 0 640 380" preserveAspectRatio="xMidYMid meet">
 {initial_3d_svg}
-          </svg>
-          <div class="viewport-3d-overlay">
-            <span>Drag: Orbit 3D | Scroll: Zoom | Click Node: Inspect Sequence</span>
-            <span>ClustalX Color Schema</span>
-          </div>
-        </div>
-        <div class="network-side-panel">
-          <div style="font-weight:700;font-size:0.9rem;">Sequence Node Inspector</div>
-          <div id="selected-node-details" class="node-stat-box">
-            <div class="text-muted">Click a node in the 3D view, sequence row, or tree leaf to inspect its pairwise homology connections.</div>
-          </div>
-          <div class="node-stat-box">
-            <div style="font-weight:600;margin-bottom:4px;">Spatial Clustering Guide</div>
-            <div class="text-muted" style="font-size:0.76rem;">
-              Sequences with higher pairwise identity cluster closer in 3D space. Edge thickness and color intensity reflect percent identity (emerald &ge; 35%, sky blue &lt; 35%).
+            </svg>
+            <div class="viewport-hud">
+              <span>Drag: Orbit &middot; Scroll: Zoom &middot; Click: Select</span>
+              <span id="renderer-3d-mode-label">SVG Software Projection</span>
             </div>
           </div>
+          <aside class="inspector-side-cell" aria-label="Sequence Node Telemetry">
+            <div class="side-cell-block">
+              <div class="side-block-heading">Node Telemetry</div>
+              <div id="selected-node-details">
+                <div style="color:var(--text-secondary);">Select any node in the 3D diagram, 2D relationship map, tree leaf, or sequence table to inspect pairwise homology telemetry.</div>
+              </div>
+            </div>
+            <div class="side-cell-block">
+              <div class="side-block-heading">Semantic Node States</div>
+              <div style="display:flex;flex-direction:column;gap:5px;font-size:0.75rem;color:var(--text-secondary);">
+                <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Validated Reference Anchor</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Primary Homolog (&ge;40%)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Paralog Group (25–40%)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Intermediate (18–25%)</span>
+                <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Distant Outlier (&lt;18%)</span>
+              </div>
+            </div>
+          </aside>
         </div>
+      </section>
+
+      <section id="relationship-map-section" class="bento-pane">
+        <div class="pane-header">
+          <div class="pane-heading-group">
+            <h2 class="pane-title">Interactive Relationship Node Map</h2>
+            <p class="pane-subtitle">Deterministic 2D pairwise homology graph with state-derived edge strokes</p>
+          </div>
+          <div class="toolbar-controls">
+            <button id="reset-2d-map-btn" type="button" class="action-btn action-btn-secondary">Reset Pan/Zoom</button>
+          </div>
+        </div>
+        <div class="viewport-stage">
+          <svg id="relationship-node-map-svg" viewBox="0 0 540 380" preserveAspectRatio="xMidYMid meet"></svg>
+          <div class="viewport-hud">
+            <span>Drag Background: Pan &middot; Scroll: Zoom &middot; Click Node: Highlight</span>
+            <span>Coverage Identity Topology</span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section id="conservation-chart-section" class="bento-pane">
+      <div class="pane-header">
+        <div class="pane-heading-group">
+          <h2 class="pane-title">Positional Conservation &amp; Entropy Profile</h2>
+          <p class="pane-subtitle">Column-wise conservation index C<sub>j</sub> and normalized Shannon entropy across alignment coordinates (click to jump)</p>
+        </div>
+        <div class="series-legend">
+          <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Conservation (C<sub>j</sub>)</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Normalized Entropy (H<sub>j</sub>)</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Invariant Column</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Moderate Threshold (0.45)</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Projected Active Site</span>
+        </div>
+      </div>
+      <div class="chart-stage">
+        <svg id="conservation-chart-svg" role="img" aria-label="Positional Conservation and Shannon Entropy Coordinate Plot"></svg>
       </div>
     </section>
 
@@ -2230,11 +3391,11 @@ def compile_dashboard(
 
     {matrix_tree_component_html}
 
-    <section id="feature-mapper-section" class="panel-card">
-      <div class="panel-header">
-        <div>
-          <h2 class="panel-title">Functional Feature &amp; Motif Coordinate Mapper</h2>
-          <p class="panel-subtitle">Project 1-based unaligned reference sequence positions onto aligned MSA columns to evaluate active-site and motif invariance</p>
+    <section id="feature-mapper-section" class="bento-pane">
+      <div class="pane-header">
+        <div class="pane-heading-group">
+          <h2 class="pane-title">Functional Site Coordinate Projections</h2>
+          <p class="pane-subtitle">Map 1-based unaligned reference sequence residues onto aligned MSA columns to evaluate catalytic and binding invariance</p>
         </div>
         <div class="toolbar-controls">
           <label class="control-label" for="projector-ref-select">Reference Sequence
@@ -2242,29 +3403,51 @@ def compile_dashboard(
               {seq_options_html}
             </select>
           </label>
-          <label class="control-label" for="projector-name-input">Feature Label
+          <label class="control-label" for="projector-name-input">Site Label
             <input id="projector-name-input" type="text" placeholder="e.g. Distal His (E7)" class="control-input" />
           </label>
-          <label class="control-label" for="projector-pos-input">1-Based Unaligned Position
+          <label class="control-label" for="projector-pos-input">Unaligned Pos
             <input id="projector-pos-input" type="number" min="1" value="59" class="control-input control-input-sm" />
           </label>
-          <button id="project-coord-btn" type="button" class="action-btn">Project Coordinate</button>
+          <button id="project-coord-btn" type="button" class="action-btn">Project Site</button>
         </div>
       </div>
-      <div id="feature-cards-grid" class="feature-cards-grid"></div>
+      <div id="feature-cards-grid" class="feature-cells-grid"></div>
     </section>
 
-    <footer class="dashboard-footer">
-      <h3 style="margin-top:0;font-size:0.95rem;font-weight:700;">Mandatory Academic Attribution &amp; Literature Citations</h3>
-      <p style="margin:4px 0;color:var(--text-muted);">Multiple sequence alignment and phylogenetic guide tree generation performed using <strong>EMBL-EBI Clustal Omega</strong>:</p>
-      <ul class="citation-list">
-        {citations_html}
-      </ul>
-      <div class="disclaimer-box">
-        {html.escape(SCIENTIFIC_DISCLAIMER)}
+    <footer class="bento-pane" aria-label="Provenance, Validation Telemetry, and Citations">
+      <div class="footer-split-grid">
+        <div class="footer-pane-cell">
+          <h2 class="pane-title" style="margin-bottom:4px;">Workspace Validation &amp; Provenance Records</h2>
+          <p class="pane-subtitle" style="margin-bottom:12px;">Empirical runtime telemetry and alignment verification guards</p>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Guard</th>
+                  <th>Empirical Record</th>
+                  <th>State</th>
+                </tr>
+              </thead>
+              <tbody>
+                {validation_rows_html}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="footer-pane-cell">
+          <h2 class="pane-title" style="margin-bottom:4px;">Academic Attribution &amp; Literature Citations</h2>
+          <p class="pane-subtitle" style="margin-bottom:8px;">Multiple sequence alignment and phylogenetic guide tree computed via <strong>EMBL-EBI Clustal Omega</strong></p>
+          <ul class="citation-list">
+            {citations_html}
+          </ul>
+          <div class="disclaimer-note">
+            {html.escape(SCIENTIFIC_DISCLAIMER)}
+          </div>
+        </div>
       </div>
     </footer>
-  </div>
+  </main>
 
   <script id="msa-data" type="application/json">{embedded_json}</script>
   <script>

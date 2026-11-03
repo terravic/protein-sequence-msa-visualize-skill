@@ -15,8 +15,8 @@
 """Pairwise Percent Identity Matrix (PIM) heatmap and Newick dendrogram generator.
 
 Parses Newick phylogenetic guide trees and Clustal Omega PIM files, computes
-hierarchical cladogram SVG coordinates, and provides HTML5/SVG components for
-interactive pairwise similarity exploration.
+hierarchical cladogram SVG coordinates, and provides DESIGN.md-compliant
+HTML5/SVG components for interactive pairwise similarity exploration.
 """
 
 from __future__ import annotations
@@ -35,6 +35,14 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("visualize_matrix")
+
+SEMANTIC_SERIES_PALETTE = (
+    "#059669",  # Functional Emerald
+    "#0D9488",  # Vibrant Teal
+    "#4F46E5",  # Vivid Indigo
+    "#D97706",  # Energetic Amber
+    "#E11D48",  # Deep Rose
+)
 
 
 def parse_pim_file(pim_path: Optional[Path]) -> Optional[Dict[str, Any]]:
@@ -191,10 +199,11 @@ def compute_tree_layout(root: Dict[str, Any]) -> Dict[str, Any]:
 
 def render_tree_svg(
     newick_str: str,
-    width: int = 640,
-    row_height: int = 46,
+    width: int = 620,
+    row_height: int = 48,
+    node_colors: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Render an interactive SVG rectangular phylogram from a Newick string."""
+    """Render an uncluttered, theme-adaptive SVG rectangular phylogram from a Newick string."""
     parsed = parse_newick(newick_str)
     layout = compute_tree_layout(parsed)
     num_leaves = int(layout["num_leaves"])
@@ -202,9 +211,9 @@ def render_tree_svg(
 
     top_pad = 28
     bottom_pad = 28
-    left_pad = 28
-    right_label_pad = 240
-    height = max(180, top_pad + bottom_pad + max(1, num_leaves - 1) * row_height + 24)
+    left_pad = 24
+    right_label_pad = 236
+    height = max(190, top_pad + bottom_pad + max(1, num_leaves - 1) * row_height + 24)
     plot_width = max(160, width - left_pad - right_label_pad)
 
     def _scale_x(dist: float) -> float:
@@ -221,7 +230,21 @@ def render_tree_svg(
         f'class="phylotree-svg">',
     ]
 
+    leaf_idx_counter = 0
+
+    def _resolve_subtree_color(node: Dict[str, Any]) -> str:
+        if node.get("is_leaf"):
+            leaf_name = str(node.get("name", ""))
+            if node_colors and leaf_name in node_colors:
+                return node_colors[leaf_name]
+            return "#0D9488"
+        children = node.get("children", [])
+        if children:
+            return _resolve_subtree_color(children[0])
+        return "#0D9488"
+
     def _draw_node(node: Dict[str, Any]) -> None:
+        nonlocal leaf_idx_counter
         nx = _scale_x(float(node["x_dist"]))
         ny = _scale_y(float(node["y_pos"]))
         children = node.get("children", [])
@@ -229,22 +252,24 @@ def render_tree_svg(
         for child in children:
             cx = _scale_x(float(child["x_dist"]))
             cy = _scale_y(float(child["y_pos"]))
-            # Vertical connector from parent Y to child Y at parent X
+            branch_hex = _resolve_subtree_color(child)
             elements.append(
-                f'<line x1="{nx}" y1="{ny}" x2="{nx}" y2="{cy}" '
-                f'stroke="#64748B" stroke-width="2" />'
+                f'<line class="tree-branch-edge" data-branch-color="{branch_hex}" '
+                f'x1="{nx}" y1="{ny}" x2="{nx}" y2="{cy}" '
+                f'stroke="{branch_hex}" stroke-opacity="0.52" stroke-width="1.75" />'
             )
-            # Horizontal branch from parent X to child X at child Y
             elements.append(
-                f'<line x1="{nx}" y1="{cy}" x2="{cx}" y2="{cy}" '
-                f'stroke="#64748B" stroke-width="2" />'
+                f'<line class="tree-branch-edge" data-branch-color="{branch_hex}" '
+                f'x1="{nx}" y1="{cy}" x2="{cx}" y2="{cy}" '
+                f'stroke="{branch_hex}" stroke-opacity="0.52" stroke-width="1.75" />'
             )
             branch_len = float(child.get("length", 0.0))
             if branch_len > 0:
                 mid_x = round((nx + cx) / 2.0, 2)
                 elements.append(
-                    f'<text x="{mid_x}" y="{cy - 5}" text-anchor="middle" '
-                    f'font-size="10" fill="#64748B" font-family="monospace">'
+                    f'<text class="tree-branch-label" x="{mid_x}" y="{cy - 5}" text-anchor="middle" '
+                    f'font-size="10" fill="var(--text-secondary, #787774)" '
+                    f'font-family="IBM Plex Mono, monospace">'
                     f"{branch_len:.3f}</text>"
                 )
             _draw_node(child)
@@ -252,17 +277,25 @@ def render_tree_svg(
         if node.get("is_leaf"):
             leaf_name = str(node.get("name", "Leaf"))
             escaped_name = html.escape(leaf_name)
+            color = (
+                node_colors[leaf_name]
+                if (node_colors and leaf_name in node_colors)
+                else SEMANTIC_SERIES_PALETTE[leaf_idx_counter % len(SEMANTIC_SERIES_PALETTE)]
+            )
+            leaf_idx_counter += 1
             elements.append(
                 f'<g class="tree-leaf-node" data-seq-id="{escaped_name}" '
-                f' style="cursor:pointer;">'
-                f'<circle cx="{nx}" cy="{ny}" r="5" fill="#0284C7" stroke="#FFFFFF" stroke-width="1.5" />'
-                f'<text x="{nx + 10}" y="{ny + 4}" font-size="12" font-weight="600" '
-                f'font-family="monospace" fill="currentColor">{escaped_name}</text>'
+                f'data-node-color="{color}" style="cursor:pointer;">'
+                f'<circle class="tree-leaf-circle" cx="{nx}" cy="{ny}" r="5.5" '
+                f'fill="{color}" stroke="var(--bg-surface, #FFFFFF)" stroke-width="1.5" />'
+                f'<text class="tree-leaf-text" x="{nx + 10}" y="{ny + 4}" font-size="11.5" font-weight="500" '
+                f'font-family="IBM Plex Mono, monospace" fill="var(--text-primary, #1C1917)">{escaped_name}</text>'
                 f"</g>"
             )
         else:
             elements.append(
-                f'<circle cx="{nx}" cy="{ny}" r="3.5" fill="#475569" />'
+                f'<circle class="tree-internal-node" cx="{nx}" cy="{ny}" r="3" '
+                f'fill="var(--text-secondary, #787774)" />'
             )
 
     _draw_node(layout["root"])
@@ -270,73 +303,96 @@ def render_tree_svg(
     return "\n".join(elements)
 
 
-def get_identity_cell_color(pct: float) -> str:
-    """Return hex color for a pairwise identity percentage (0..100%)."""
-    clamped = max(0.0, min(100.0, pct))
-    if clamped >= 90.0:
-        return "#059669"  # High identity emerald
-    if clamped >= 70.0:
-        return "#10B981"
-    if clamped >= 50.0:
-        return "#0D9488"  # Moderate-high teal
-    if clamped >= 35.0:
-        return "#0284C7"  # Moderate sky blue
-    if clamped >= 20.0:
-        return "#2563EB"  # Low-moderate royal blue
-    return "#1E3A8A"  # Distant homology deep blue
+def _hex_to_rgb(hex_code: str) -> Tuple[int, int, int]:
+    h = hex_code.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def interpolate_hex_color(hex_a: str, hex_b: str, t: float) -> str:
+    """Linearly interpolate between two 6-digit hex colors."""
+    ratio = max(0.0, min(1.0, t))
+    ra, ga, ba = _hex_to_rgb(hex_a)
+    rb, gb, bb = _hex_to_rgb(hex_b)
+    r = round(ra + (rb - ra) * ratio)
+    g = round(ga + (gb - ga) * ratio)
+    b = round(ba + (bb - ba) * ratio)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def get_identity_cell_color(pct: float, theme: str = "light") -> str:
+    """Return DESIGN.md heatmap hex color for a pairwise identity percentage (0..100%).
+
+    Transitions smoothly from the active surface background tone (#FFFFFF in light mode,
+    #16171D in dark mode) through Vibrant Teal (#0D9488) and Vivid Indigo (#4F46E5)
+    to Deep Rose (#E11D48).
+    """
+    surface = "#16171D" if theme == "dark" else "#FFFFFF"
+    t = max(0.0, min(100.0, pct)) / 100.0
+    if t <= 1.0 / 3.0:
+        return interpolate_hex_color(surface, "#0D9488", t * 3.0)
+    if t <= 2.0 / 3.0:
+        return interpolate_hex_color("#0D9488", "#4F46E5", (t - 1.0 / 3.0) * 3.0)
+    return interpolate_hex_color("#4F46E5", "#E11D48", (t - 2.0 / 3.0) * 3.0)
 
 
 def generate_matrix_and_tree_component_html(tree_svg: str) -> str:
-    """Return the HTML5 container markup for the PIM heatmap and phylogenetic cladogram."""
+    """Return single-level bento HTML5 markup for the PIM heatmap and phylogenetic cladogram."""
     return f"""
-<div class="dual-grid-section">
-  <section id="pim-heatmap-section" class="panel-card">
-    <div class="panel-header">
-      <div>
-        <h2 class="panel-title">All-vs-All Pairwise Percent Identity Matrix (PIM)</h2>
-        <p class="panel-subtitle">Interactive homology matrix across four mathematical denominator definitions</p>
+<div class="bento-grid-2col">
+  <section id="pim-heatmap-section" class="bento-pane">
+    <div class="pane-header">
+      <div class="pane-heading-group">
+        <h2 class="pane-title">Pairwise Identity Matrix</h2>
+        <p class="pane-subtitle">Symmetric N&times;N homology heatmap across four sequence identity definitions</p>
       </div>
       <div class="toolbar-controls">
-        <label class="control-label" for="pim-metric-select">Identity Metric
+        <label class="control-label" for="pim-metric-select">Denominator
           <select id="pim-metric-select" class="control-input">
-            <option value="global" selected>Global Identity (Matches / Alignment Length)</option>
-            <option value="coverage">Sequence Coverage Identity (Matches / Min Length)</option>
-            <option value="overlap">Overlap Identity (Excludes Terminal Gaps)</option>
-            <option value="external">Clustal Omega PIM Endpoint</option>
+            <option value="global" selected>Global Identity (Matches / L)</option>
+            <option value="coverage">Coverage Identity (Matches / Min Len)</option>
+            <option value="overlap">Overlap Identity (Excl. Terminal Gaps)</option>
+            <option value="external">Clustal Omega PIM</option>
           </select>
         </label>
-        <button id="export-pim-csv-btn" type="button" class="action-btn action-btn-secondary">Export CSV</button>
-        <button id="export-pim-json-btn" type="button" class="action-btn action-btn-secondary">Export JSON</button>
+        <button id="export-pim-csv-btn" type="button" class="action-btn action-btn-secondary">CSV</button>
+        <button id="export-pim-json-btn" type="button" class="action-btn action-btn-secondary">JSON</button>
       </div>
     </div>
 
-    <div class="pim-summary-strip">
-      <div class="metric-pill">
-        <span class="metric-pill-label">Multisequence Conservation Index:</span>
-        <strong id="pim-conservation-index-val">--</strong>
+    <div class="pim-meta-bar">
+      <div class="pim-stat-item">
+        <span class="meta-label">Conservation Index</span>
+        <strong id="pim-conservation-index-val" class="mono-inline">--</strong>
       </div>
-      <div class="metric-pill">
-        <span class="metric-pill-label">Active Metric Mean Pairwise Identity:</span>
-        <strong id="pim-active-mean-val">--</strong>
+      <div class="pim-stat-item">
+        <span class="meta-label">Off-Diagonal Mean</span>
+        <strong id="pim-active-mean-val" class="mono-inline">--</strong>
+      </div>
+      <div class="pim-gradient-legend" aria-label="Identity Color Scale">
+        <span class="mono-inline">0%</span>
+        <span id="pim-scale-bar" class="pim-scale-bar"></span>
+        <span class="mono-inline">100%</span>
       </div>
     </div>
 
     <div id="pim-heatmap-container" class="pim-heatmap-container"></div>
-    <div id="pim-tooltip" class="pim-tooltip hidden"></div>
+    <div id="pim-tooltip" class="pane-substrip">
+      Hover or click any matrix cell to inspect pairwise residue matches, terminal gaps, and denominator-specific identity scores.
+    </div>
   </section>
 
-  <section id="phylotree-section" class="panel-card">
-    <div class="panel-header">
-      <div>
-        <h2 class="panel-title">Phylogenetic Guide Tree Cladogram</h2>
-        <p class="panel-subtitle">Hierarchical clustering tree (Newick format) with evolutionary branch lengths; hover or click leaf nodes to highlight sequence tracks</p>
+  <section id="phylotree-section" class="bento-pane">
+    <div class="pane-header">
+      <div class="pane-heading-group">
+        <h2 class="pane-title">Phylogenetic Guide Tree</h2>
+        <p class="pane-subtitle">Newick hierarchical phylogram with evolutionary branch distances; click leaf nodes to highlight homologs</p>
       </div>
     </div>
     <div id="phylotree-container" class="phylotree-container">
       {tree_svg}
     </div>
     <details class="newick-raw-details">
-      <summary>View Raw Newick Tree String</summary>
+      <summary>Raw Newick Topology String</summary>
       <pre id="newick-raw-pre" class="newick-raw-pre"></pre>
     </details>
   </section>

@@ -224,21 +224,23 @@ def test_newick_parser_and_tree_svg() -> None:
 
 
 def test_color_schemes_and_alignment_svg() -> None:
-    for scheme in ("ClustalX", "Zappo", "Taylor", "Hydrophobicity", "Monochromatic"):
+    for scheme in ("Semantic", "ClustalX", "Zappo", "Taylor", "Hydrophobicity", "Monochromatic"):
         assert scheme in COLOR_PALETTES
         color = get_residue_color("H", scheme=scheme)
         assert color.startswith("#") and len(color) == 7
 
-    assert get_conservation_bar_color(0.90) == "#16A34A"
-    assert get_conservation_bar_color(0.55) == "#D97706"
-    assert get_conservation_bar_color(0.15) == "#94A3B8"
+    assert get_conservation_bar_color(0.90) == "#059669"
+    assert get_conservation_bar_color(0.55) == "#0D9488"
+    assert get_conservation_bar_color(0.30) == "#D97706"
+    assert get_conservation_bar_color(0.10) == "#E11D48"
 
     info = extract_accession_and_label("sp|P69905|HBA_HUMAN")
     assert info["accession"] == "P69905"
     assert info["name"] == "HBA_HUMAN"
 
-    assert get_identity_cell_color(95.0) == "#059669"
-    assert get_identity_cell_color(10.0) == "#1E3A8A"
+    assert get_identity_cell_color(0.0, theme="light") == "#FFFFFF"
+    assert get_identity_cell_color(0.0, theme="dark") == "#16171D"
+    assert get_identity_cell_color(100.0, theme="light") == "#E11D48"
 
 
 def test_license_guard_creation(tmp_path: Path) -> None:

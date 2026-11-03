@@ -14,9 +14,9 @@
 # limitations under the License.
 """Interactive multi-track sequence alignment visualizer module.
 
-Provides biochemical color palettes (ClustalX, Zappo, Taylor, Hydrophobicity,
-Monochromatic), SVG/HTML conservation bar track generators, and synchronized
-dual-axis alignment viewer markup.
+Provides biochemical color palettes (Semantic, ClustalX, Zappo, Taylor,
+Hydrophobicity, Monochromatic), SVG/HTML conservation bar track generators,
+and synchronized dual-axis alignment viewer markup adhering to DESIGN.md.
 """
 
 from __future__ import annotations
@@ -36,6 +36,31 @@ logging.basicConfig(
 logger = logging.getLogger("visualize_alignment")
 
 COLOR_PALETTES: Dict[str, Dict[str, str]] = {
+    "Semantic": {
+        "A": "#0D9488",
+        "I": "#0D9488",
+        "L": "#0D9488",
+        "M": "#0D9488",
+        "F": "#0D9488",
+        "W": "#0D9488",
+        "V": "#0D9488",
+        "Y": "#0D9488",
+        "N": "#059669",
+        "Q": "#059669",
+        "S": "#059669",
+        "T": "#059669",
+        "K": "#4F46E5",
+        "R": "#4F46E5",
+        "H": "#4F46E5",
+        "D": "#E11D48",
+        "E": "#E11D48",
+        "C": "#D97706",
+        "G": "#D97706",
+        "P": "#D97706",
+        "-": "#787774",
+        ".": "#787774",
+        "X": "#787774",
+    },
     "ClustalX": {
         "A": "#1F77B4",
         "I": "#1F77B4",
@@ -57,9 +82,9 @@ COLOR_PALETTES: Dict[str, Dict[str, str]] = {
         "P": "#FF7F0E",
         "H": "#17BECF",
         "Y": "#17BECF",
-        "-": "#94A3B8",
-        ".": "#94A3B8",
-        "X": "#94A3B8",
+        "-": "#787774",
+        ".": "#787774",
+        "X": "#787774",
     },
     "Zappo": {
         "I": "#FFA07A",
@@ -70,21 +95,21 @@ COLOR_PALETTES: Dict[str, Dict[str, str]] = {
         "F": "#FFA07A",
         "W": "#FFA07A",
         "Y": "#FFA07A",
-        "K": "#0000FF",
-        "R": "#0000FF",
-        "H": "#0000FF",
-        "D": "#FF0000",
-        "E": "#FF0000",
-        "S": "#00FF00",
-        "T": "#00FF00",
-        "N": "#00FF00",
-        "Q": "#00FF00",
-        "P": "#FF00FF",
-        "G": "#FF00FF",
-        "C": "#FFFF00",
-        "-": "#94A3B8",
-        ".": "#94A3B8",
-        "X": "#94A3B8",
+        "K": "#4F46E5",
+        "R": "#4F46E5",
+        "H": "#4F46E5",
+        "D": "#E11D48",
+        "E": "#E11D48",
+        "S": "#059669",
+        "T": "#059669",
+        "N": "#059669",
+        "Q": "#059669",
+        "P": "#D97706",
+        "G": "#D97706",
+        "C": "#0D9488",
+        "-": "#787774",
+        ".": "#787774",
+        "X": "#787774",
     },
     "Taylor": {
         "A": "#CCFF00",
@@ -107,40 +132,40 @@ COLOR_PALETTES: Dict[str, Dict[str, str]] = {
         "W": "#00CCFF",
         "Y": "#00FFCC",
         "V": "#99FF00",
-        "-": "#94A3B8",
-        ".": "#94A3B8",
-        "X": "#94A3B8",
+        "-": "#787774",
+        ".": "#787774",
+        "X": "#787774",
     },
     "Hydrophobicity": {
-        "I": "#D7191C",
-        "V": "#DC2B24",
-        "L": "#E3432F",
-        "F": "#EF7546",
-        "C": "#F48850",
-        "M": "#F9AA60",
-        "A": "#FBB265",
-        "G": "#E6F598",
-        "T": "#D1EC9C",
-        "S": "#C7E89E",
-        "W": "#BBE3A1",
-        "Y": "#99D5A4",
-        "P": "#80C7A5",
-        "H": "#4393C3",
-        "E": "#3682BA",
-        "Q": "#3682BA",
-        "D": "#3682BA",
-        "N": "#3682BA",
-        "K": "#2B6CB0",
-        "R": "#1E4E8C",
-        "-": "#94A3B8",
-        ".": "#94A3B8",
-        "X": "#94A3B8",
+        "I": "#E11D48",
+        "V": "#D9465F",
+        "L": "#D97706",
+        "F": "#DF8B16",
+        "C": "#E59F26",
+        "M": "#059669",
+        "A": "#0D9488",
+        "G": "#149E92",
+        "T": "#2587A8",
+        "S": "#3375BE",
+        "W": "#3D67CD",
+        "Y": "#455ADA",
+        "P": "#4A50E1",
+        "H": "#4F46E5",
+        "E": "#4F46E5",
+        "Q": "#4F46E5",
+        "D": "#4F46E5",
+        "N": "#4F46E5",
+        "K": "#4338CA",
+        "R": "#3730A3",
+        "-": "#787774",
+        ".": "#787774",
+        "X": "#787774",
     },
     "Monochromatic": {
-        aa: "#475569"
+        aa: "#787774"
         for aa in "ACDEFGHIKLMNPQRSTVWY"
     }
-    | {"-": "#94A3B8", ".": "#94A3B8", "X": "#94A3B8"},
+    | {"-": "#9A9895", ".": "#9A9895", "X": "#9A9895"},
 }
 
 KYTE_DOOLITTLE_SCORES: Dict[str, float] = {
@@ -168,19 +193,21 @@ KYTE_DOOLITTLE_SCORES: Dict[str, float] = {
 }
 
 
-def get_residue_color(residue: str, scheme: str = "ClustalX") -> str:
+def get_residue_color(residue: str, scheme: str = "Semantic") -> str:
     """Return hex color code for an amino acid character under the requested scheme."""
-    palette = COLOR_PALETTES.get(scheme, COLOR_PALETTES["ClustalX"])
-    return palette.get(residue.upper(), "#94A3B8")
+    palette = COLOR_PALETTES.get(scheme, COLOR_PALETTES["Semantic"])
+    return palette.get(residue.upper(), "#787774")
 
 
 def get_conservation_bar_color(score: float) -> str:
-    """Return color hex code for conservation bar height in [0.0, 1.0]."""
+    """Return DESIGN.md semantic hex color code for conservation score in [0.0, 1.0]."""
     if score >= 0.75:
-        return "#16A34A"  # High conservation (green)
+        return "#059669"  # Functional Emerald (validated / highly conserved)
     if score >= 0.45:
-        return "#D97706"  # Moderate conservation (amber/orange)
-    return "#94A3B8"  # Variable (slate gray)
+        return "#0D9488"  # Vibrant Teal (nominal conservation)
+    if score >= 0.25:
+        return "#D97706"  # Energetic Amber (intermediate / warning threshold)
+    return "#E11D48"  # Deep Rose (high divergence / critical variability)
 
 
 def extract_accession_and_label(seq_id: str) -> Dict[str, str]:
@@ -204,12 +231,19 @@ def extract_accession_and_label(seq_id: str) -> Dict[str, str]:
 def render_static_alignment_svg(
     sequences: List[Dict[str, Any]],
     columns: List[Dict[str, Any]],
-    scheme: str = "ClustalX",
+    scheme: str = "Semantic",
     cell_width: int = 16,
     cell_height: int = 22,
+    theme: str = "light",
 ) -> str:
     """Generate a high-resolution standalone SVG of the alignment and conservation track."""
-    label_width = 210
+    is_dark = theme == "dark"
+    bg_surface = "#16171D" if is_dark else "#FFFFFF"
+    text_primary = "#ECE8E2" if is_dark else "#1C1917"
+    text_secondary = "#9A9895" if is_dark else "#787774"
+    grid_line = "#292A30" if is_dark else "#E7E5E4"
+
+    label_width = 216
     top_margin = 76
     bottom_margin = 34
     align_len = len(columns)
@@ -220,10 +254,13 @@ def render_static_alignment_svg(
 
     svg_parts: List[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total_width} {total_height}" '
-        f'width="{total_width}" height="{total_height}" font-family="monospace" font-size="12">',
-        f'<rect width="{total_width}" height="{total_height}" fill="#FFFFFF" />',
-        '<text x="12" y="24" font-weight="bold" fill="#0F172A">Conservation</text>',
-        '<text x="12" y="64" font-weight="bold" fill="#475569">Position</text>',
+        f'width="{total_width}" height="{total_height}" '
+        f'font-family="IBM Plex Mono, monospace" font-size="12">',
+        f'<rect width="{total_width}" height="{total_height}" fill="{bg_surface}" />',
+        f'<line x1="0" y1="48" x2="{total_width}" y2="48" stroke="{grid_line}" stroke-width="1" />',
+        f'<line x1="0" y1="72" x2="{total_width}" y2="72" stroke="{grid_line}" stroke-width="1" />',
+        f'<text x="12" y="28" font-weight="600" fill="{text_primary}">Conservation</text>',
+        f'<text x="12" y="64" font-weight="500" fill="{text_secondary}">Position</text>',
     ]
 
     # Render ruler and conservation bars
@@ -233,7 +270,7 @@ def render_static_alignment_svg(
         score = float(col["conservation_score"])
         x = label_width + idx * cell_width
         bar_h = max(2, int(round(score * 34)))
-        bar_y = 42 - bar_h
+        bar_y = 44 - bar_h
         bar_color = get_conservation_bar_color(score)
         svg_parts.append(
             f'<rect x="{x + 1}" y="{bar_y}" width="{cell_width - 2}" height="{bar_h}" '
@@ -241,7 +278,7 @@ def render_static_alignment_svg(
         )
         if pos == 1 or pos % 10 == 0:
             svg_parts.append(
-                f'<text x="{x + 2}" y="64" font-size="10" fill="#475569">{pos}</text>'
+                f'<text x="{x + 2}" y="64" font-size="10" fill="{text_secondary}">{pos}</text>'
             )
 
     # Render sequence rows
@@ -250,8 +287,8 @@ def render_static_alignment_svg(
         seq_id = html.escape(str(seq_obj["id"]))
         unaligned_len = int(seq_obj.get("unaligned_length", 0))
         svg_parts.append(
-            f'<text x="12" y="{y + 15}" fill="#0F172A" font-weight="600">'
-            f"{seq_id} ({unaligned_len} aa)</text>"
+            f'<text x="12" y="{y + 15}" fill="{text_primary}" font-weight="500">'
+            f"{seq_id} ({unaligned_len}aa)</text>"
         )
         aligned_str = str(seq_obj["aligned_sequence"])
         for col_idx, aa in enumerate(aligned_str):
@@ -260,9 +297,9 @@ def render_static_alignment_svg(
                 bg = get_residue_color(aa, scheme=scheme)
                 svg_parts.append(
                     f'<rect x="{x}" y="{y + 1}" width="{cell_width - 1}" '
-                    f'height="{cell_height - 2}" fill="{bg}" fill-opacity="0.28" rx="2" />'
+                    f'height="{cell_height - 2}" fill="{bg}" fill-opacity="0.22" rx="2" />'
                 )
-            text_color = "#0F172A" if aa not in ("-", ".") else "#94A3B8"
+            text_color = text_primary if aa not in ("-", ".") else text_secondary
             svg_parts.append(
                 f'<text x="{x + (cell_width // 2)}" y="{y + 15}" text-anchor="middle" '
                 f'fill="{text_color}">{html.escape(aa)}</text>'
@@ -271,7 +308,10 @@ def render_static_alignment_svg(
     # Consensus row
     cons_y = top_margin + num_seqs * cell_height + 6
     svg_parts.append(
-        f'<text x="12" y="{cons_y + 14}" font-weight="bold" fill="#0F172A">Consensus</text>'
+        f'<line x1="0" y1="{cons_y - 2}" x2="{total_width}" y2="{cons_y - 2}" stroke="{grid_line}" stroke-width="1" />'
+    )
+    svg_parts.append(
+        f'<text x="12" y="{cons_y + 14}" font-weight="600" fill="{text_primary}">Consensus</text>'
     )
     for col in columns:
         idx = int(col["index"])
@@ -279,7 +319,7 @@ def render_static_alignment_svg(
         x = label_width + idx * cell_width
         svg_parts.append(
             f'<text x="{x + (cell_width // 2)}" y="{cons_y + 14}" text-anchor="middle" '
-            f'font-weight="bold" fill="#1E293B">{cons_aa}</text>'
+            f'font-weight="600" fill="{text_primary}">{cons_aa}</text>'
         )
 
     svg_parts.append("</svg>")
@@ -287,48 +327,49 @@ def render_static_alignment_svg(
 
 
 def generate_alignment_component_html() -> str:
-    """Return the HTML5 container markup for the interactive alignment viewer."""
+    """Return single-level bento HTML5 markup for the interactive alignment viewer."""
     return """
-<section id="alignment-viewer-section" class="panel-card">
-  <div class="panel-header">
-    <div>
-      <h2 class="panel-title">Interactive Multi-Track Sequence Alignment Viewer</h2>
-      <p class="panel-subtitle">Synchronized dual-axis alignment matrix with per-column Shannon entropy conservation bars and dynamic consensus sequence</p>
+<section id="alignment-viewer-section" class="bento-pane">
+  <div class="pane-header">
+    <div class="pane-heading-group">
+      <h2 class="pane-title">Multi-Track Sequence Alignment</h2>
+      <p class="pane-subtitle">Synchronized residue matrix, Shannon conservation bars, dynamic consensus, and regex motif scanner</p>
     </div>
     <div class="toolbar-controls">
-      <label class="control-label" for="color-scheme-select">Color Scheme
+      <label class="control-label" for="color-scheme-select">Palette
         <select id="color-scheme-select" class="control-input">
-          <option value="ClustalX" selected>ClustalX (Biochemical)</option>
-          <option value="Zappo">Zappo (Physicochemical)</option>
-          <option value="Taylor">Taylor (Rainbow)</option>
-          <option value="Hydrophobicity">Hydrophobicity (Kyte-Doolittle)</option>
+          <option value="Semantic" selected>Semantic Biochemical</option>
+          <option value="ClustalX">ClustalX</option>
+          <option value="Zappo">Zappo</option>
+          <option value="Taylor">Taylor</option>
+          <option value="Hydrophobicity">Hydrophobicity</option>
           <option value="Monochromatic">Monochromatic</option>
         </select>
       </label>
-      <label class="control-label" for="consensus-threshold-slider">Consensus Threshold: <span id="consensus-threshold-val">80%</span>
+      <label class="control-label" for="consensus-threshold-slider">Consensus <span id="consensus-threshold-val" class="mono-inline">80%</span>
         <input id="consensus-threshold-slider" type="range" min="50" max="100" step="5" value="80" class="control-slider" />
       </label>
-      <label class="control-label" for="font-size-slider">Cell Size: <span id="font-size-val">18px</span>
+      <label class="control-label" for="font-size-slider">Cell <span id="font-size-val" class="mono-inline">18px</span>
         <input id="font-size-slider" type="range" min="14" max="26" step="2" value="18" class="control-slider" />
       </label>
-      <label class="control-label" for="jump-position-input">Jump to Position
+      <label class="control-label" for="jump-position-input">Column
         <input id="jump-position-input" type="number" min="1" placeholder="Col #" class="control-input control-input-sm" />
       </label>
-      <label class="control-label" for="motif-search-input">Find Motif (Regex)
-        <input id="motif-search-input" type="text" placeholder="e.g. H..H or G..G.G" class="control-input" />
+      <label class="control-label" for="motif-search-input">Motif Regex
+        <input id="motif-search-input" type="text" placeholder="e.g. H..H or L..H" class="control-input" />
       </label>
-      <button id="clear-highlights-btn" type="button" class="action-btn action-btn-secondary">Clear Filter</button>
+      <button id="clear-highlights-btn" type="button" class="action-btn action-btn-secondary">Reset Filter</button>
     </div>
   </div>
 
-  <div id="motif-match-banner" class="info-banner hidden"></div>
+  <div id="motif-match-banner" class="status-strip hidden"></div>
 
   <div class="msa-viewport-wrapper">
     <div id="msa-fixed-headers" class="msa-fixed-headers">
-      <div class="msa-header-cell msa-ruler-label">Position Ruler</div>
-      <div class="msa-header-cell msa-conservation-label">Conservation Score</div>
+      <div class="msa-header-cell msa-ruler-label">Position</div>
+      <div class="msa-header-cell msa-conservation-label">Conservation</div>
       <div id="msa-sequence-labels" class="msa-sequence-labels"></div>
-      <div class="msa-header-cell msa-consensus-label">Consensus Sequence</div>
+      <div class="msa-header-cell msa-consensus-label">Consensus</div>
     </div>
     <div id="msa-scroll-viewport" class="msa-scroll-viewport">
       <div id="msa-ruler-track" class="msa-ruler-track"></div>
@@ -338,13 +379,13 @@ def generate_alignment_component_html() -> str:
     </div>
   </div>
 
-  <div id="column-inspector-drawer" class="inspector-drawer">
+  <div id="column-inspector-drawer" class="pane-substrip">
     <div class="inspector-header">
-      <h3 id="inspector-title" class="inspector-title">Column Inspector (Click any alignment column to inspect residue breakdown)</h3>
-      <span id="inspector-badge" class="status-badge">Ready</span>
+      <span id="inspector-title" class="inspector-title">Column Telemetry Inspector — Select any alignment column or conservation bar</span>
+      <span id="inspector-badge" class="state-token state-nominal">READY</span>
     </div>
     <div id="inspector-body" class="inspector-body">
-      <p class="text-muted">Select a column in the alignment viewer or conservation bar chart above to inspect exact Shannon entropy (bits), normalized conservation index, gap frequency, and amino acid distribution.</p>
+      Click any column in the alignment matrix or positional conservation chart to inspect Shannon entropy (bits), normalized conservation score, gap frequency, and residue breakdown across homologs.
     </div>
   </div>
 </section>
@@ -364,9 +405,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--scheme",
         type=str,
-        default="ClustalX",
+        default="Semantic",
         choices=list(COLOR_PALETTES.keys()),
-        help="Biochemical color scheme (default: ClustalX).",
+        help="Biochemical color scheme (default: Semantic).",
     )
     parser.add_argument(
         "-o",
