@@ -240,17 +240,22 @@ def render_static_alignment_svg(
     """Generate a high-resolution standalone SVG of the alignment and conservation track."""
     is_dark = theme == "dark"
     bg_surface = "#16171D" if is_dark else "#FFFFFF"
+    bg_header = "#0D0E11" if is_dark else "#FAFAF9"
     text_primary = "#ECE8E2" if is_dark else "#1C1917"
     text_secondary = "#9A9895" if is_dark else "#787774"
     grid_line = "#292A30" if is_dark else "#E7E5E4"
 
-    label_width = 216
-    top_margin = 76
-    bottom_margin = 34
+    max_label_chars = max(
+        (len(f"{seq_obj['id']} ({int(seq_obj.get('unaligned_length', 0))}aa)") for seq_obj in sequences),
+        default=24,
+    )
+    label_width = max(224, min(360, int(max_label_chars * 7.6) + 28))
+    top_margin = 82
+    bottom_margin = 38
     align_len = len(columns)
     num_seqs = len(sequences)
 
-    total_width = label_width + (align_len * cell_width) + 24
+    total_width = label_width + (align_len * cell_width) + 28
     total_height = top_margin + (num_seqs * cell_height) + bottom_margin
 
     svg_parts: List[str] = [
@@ -258,10 +263,12 @@ def render_static_alignment_svg(
         f'width="{total_width}" height="{total_height}" '
         f'font-family="IBM Plex Mono, monospace" font-size="12">',
         f'<rect width="{total_width}" height="{total_height}" fill="{bg_surface}" />',
-        f'<line x1="0" y1="48" x2="{total_width}" y2="48" stroke="{grid_line}" stroke-width="1" />',
-        f'<line x1="0" y1="72" x2="{total_width}" y2="72" stroke="{grid_line}" stroke-width="1" />',
-        f'<text x="12" y="28" font-weight="600" fill="{text_primary}">Conservation</text>',
-        f'<text x="12" y="64" font-weight="500" fill="{text_secondary}">Position</text>',
+        f'<rect x="0" y="0" width="{total_width}" height="78" fill="{bg_header}" />',
+        f'<line x1="0" y1="50" x2="{total_width}" y2="50" stroke="{grid_line}" stroke-width="1" />',
+        f'<line x1="0" y1="78" x2="{total_width}" y2="78" stroke="{grid_line}" stroke-width="1" />',
+        f'<line x1="{label_width - 8}" y1="0" x2="{label_width - 8}" y2="{total_height}" stroke="{grid_line}" stroke-width="1" />',
+        f'<text x="14" y="30" font-weight="600" fill="{text_primary}">Conservation</text>',
+        f'<text x="14" y="68" font-weight="500" font-size="11" fill="{text_secondary}">Position</text>',
     ]
 
     # Render ruler and conservation bars
@@ -270,16 +277,20 @@ def render_static_alignment_svg(
         pos = int(col["position"])
         score = float(col["conservation_score"])
         x = label_width + idx * cell_width
-        bar_h = max(2, int(round(score * 34)))
-        bar_y = 44 - bar_h
+        bar_h = max(3, int(round(score * 36)))
+        bar_y = 46 - bar_h
         bar_color = get_conservation_bar_color(score)
         svg_parts.append(
-            f'<rect x="{x + 1}" y="{bar_y}" width="{cell_width - 2}" height="{bar_h}" '
-            f'fill="{bar_color}" rx="1" />'
+            f'<rect x="{x + 1.5}" y="{bar_y}" width="{max(2, cell_width - 3)}" height="{bar_h}" '
+            f'fill="{bar_color}" fill-opacity="0.88" rx="1.5" />'
         )
         if pos == 1 or pos % 10 == 0:
             svg_parts.append(
-                f'<text x="{x + 2}" y="64" font-size="10" fill="{text_secondary}">{pos}</text>'
+                f'<text x="{x + (cell_width // 2)}" y="68" text-anchor="middle" font-size="10" fill="{text_secondary}">{pos}</text>'
+            )
+        elif pos % 5 == 0:
+            svg_parts.append(
+                f'<line x1="{x + (cell_width // 2)}" y1="62" x2="{x + (cell_width // 2)}" y2="68" stroke="{grid_line}" stroke-width="1" />'
             )
 
     # Render sequence rows
@@ -287,8 +298,12 @@ def render_static_alignment_svg(
         y = top_margin + row_idx * cell_height
         seq_id = html.escape(str(seq_obj["id"]))
         unaligned_len = int(seq_obj.get("unaligned_length", 0))
+        if row_idx % 2 == 1:
+            svg_parts.append(
+                f'<rect x="0" y="{y}" width="{total_width}" height="{cell_height}" fill="{bg_header}" fill-opacity="0.45" />'
+            )
         svg_parts.append(
-            f'<text x="12" y="{y + 15}" fill="{text_primary}" font-weight="500">'
+            f'<text x="14" y="{y + 15}" fill="{text_primary}" font-weight="500">'
             f"{seq_id} ({unaligned_len}aa)</text>"
         )
         aligned_str = str(seq_obj["aligned_sequence"])
@@ -297,8 +312,9 @@ def render_static_alignment_svg(
             if aa not in ("-", "."):
                 bg = get_residue_color(aa, scheme=scheme)
                 svg_parts.append(
-                    f'<rect x="{x}" y="{y + 1}" width="{cell_width - 1}" '
-                    f'height="{cell_height - 2}" fill="{bg}" fill-opacity="0.22" rx="2" />'
+                    f'<rect x="{x + 0.5}" y="{y + 1.5}" width="{cell_width - 1.5}" '
+                    f'height="{cell_height - 3}" fill="{bg}" fill-opacity="0.24" '
+                    f'stroke="{bg}" stroke-opacity="0.28" stroke-width="0.6" rx="2.5" />'
                 )
             text_color = text_primary if aa not in ("-", ".") else text_secondary
             svg_parts.append(
@@ -309,10 +325,13 @@ def render_static_alignment_svg(
     # Consensus row
     cons_y = top_margin + num_seqs * cell_height + 6
     svg_parts.append(
-        f'<line x1="0" y1="{cons_y - 2}" x2="{total_width}" y2="{cons_y - 2}" stroke="{grid_line}" stroke-width="1" />'
+        f'<rect x="0" y="{cons_y - 4}" width="{total_width}" height="28" fill="{bg_header}" />'
     )
     svg_parts.append(
-        f'<text x="12" y="{cons_y + 14}" font-weight="600" fill="{text_primary}">Consensus</text>'
+        f'<line x1="0" y1="{cons_y - 4}" x2="{total_width}" y2="{cons_y - 4}" stroke="{grid_line}" stroke-width="1" />'
+    )
+    svg_parts.append(
+        f'<text x="14" y="{cons_y + 14}" font-weight="600" fill="{text_primary}">Consensus</text>'
     )
     for col in columns:
         idx = int(col["index"])
@@ -334,7 +353,7 @@ def generate_alignment_component_html() -> str:
   <div class="pane-header">
     <div class="pane-heading-group">
       <h2 class="pane-title">Multi-Track Sequence Alignment</h2>
-      <p class="pane-subtitle">Synchronized residue matrix, Shannon conservation bars, dynamic consensus, and regex motif scanner</p>
+      <p class="pane-subtitle">Synchronized residue matrix, Shannon conservation bars, dynamic consensus, and cursor-anchored zoom (Ctrl+Scroll)</p>
     </div>
     <div class="toolbar-controls">
       <label class="control-label" for="color-scheme-select">Palette
@@ -350,9 +369,14 @@ def generate_alignment_component_html() -> str:
       <label class="control-label" for="consensus-threshold-slider">Consensus <span id="consensus-threshold-val" class="mono-inline">80%</span>
         <input id="consensus-threshold-slider" type="range" min="50" max="100" step="5" value="80" class="control-slider" />
       </label>
-      <label class="control-label" for="font-size-slider">Cell <span id="font-size-val" class="mono-inline">18px</span>
-        <input id="font-size-slider" type="range" min="14" max="26" step="2" value="18" class="control-slider" />
+      <label class="control-label" for="font-size-slider">Zoom <span id="font-size-val" class="mono-inline">18px · Standard</span>
+        <input id="font-size-slider" type="range" min="6" max="32" step="1" value="18" class="control-slider" />
       </label>
+      <div class="zoom-ctrl-group" role="group" aria-label="Alignment Zoom Controls">
+        <button id="msa-zoom-out-btn" type="button" class="zoom-icon-btn" title="Zoom Out Alignment" aria-label="Zoom Out Alignment">-</button>
+        <button id="msa-zoom-in-btn" type="button" class="zoom-icon-btn" title="Zoom In Alignment" aria-label="Zoom In Alignment">+</button>
+        <button id="msa-zoom-fit-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Fit Alignment Overview" aria-label="Fit Alignment Overview">Fit</button>
+      </div>
       <label class="control-label" for="jump-position-input">Column
         <input id="jump-position-input" type="number" min="1" placeholder="Col #" class="control-input control-input-sm" />
       </label>

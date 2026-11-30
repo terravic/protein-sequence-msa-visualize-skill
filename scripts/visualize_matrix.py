@@ -200,22 +200,22 @@ def compute_tree_layout(root: Dict[str, Any]) -> Dict[str, Any]:
 
 def render_tree_svg(
     newick_str: str,
-    width: int = 620,
-    row_height: int = 48,
+    width: int = 640,
+    row_height: int = 56,
     node_colors: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Render an uncluttered, theme-adaptive SVG rectangular phylogram from a Newick string."""
+    """Render a detailed, uncluttered SVG curved phylogram with scale bar and radial nodes."""
     parsed = parse_newick(newick_str)
     layout = compute_tree_layout(parsed)
     num_leaves = int(layout["num_leaves"])
     max_dist = float(layout["max_distance"])
 
-    top_pad = 28
-    bottom_pad = 28
-    left_pad = 24
-    right_label_pad = 236
-    height = max(190, top_pad + bottom_pad + max(1, num_leaves - 1) * row_height + 24)
-    plot_width = max(160, width - left_pad - right_label_pad)
+    top_pad = 34
+    bottom_pad = 50
+    left_pad = 30
+    right_label_pad = 248
+    height = max(240, top_pad + bottom_pad + max(1, num_leaves - 1) * row_height + 20)
+    plot_width = max(180, width - left_pad - right_label_pad)
 
     def _scale_x(dist: float) -> float:
         return round(left_pad + (dist / max_dist) * plot_width, 2)
@@ -225,10 +225,33 @@ def render_tree_svg(
             return round(height / 2.0, 2)
         return round(top_pad + y_idx * row_height, 2)
 
+    # Collect unique palette colors for radial sphere gradients
+    palette_colors = set(SEMANTIC_SERIES_PALETTE)
+    if node_colors:
+        palette_colors.update(node_colors.values())
+
+    defs_parts: List[str] = ["<defs>"]
+    color_grad_id: Dict[str, str] = {}
+    for idx_c, hex_c in enumerate(sorted(palette_colors)):
+        gid = f"treeNodeGrad{idx_c}"
+        color_grad_id[hex_c] = gid
+        light_c = interpolate_hex_color(hex_c, "#FFFFFF", 0.42)
+        dark_c = interpolate_hex_color(hex_c, "#0D0E11", 0.28)
+        defs_parts.append(
+            f'<radialGradient id="{gid}" cx="35%" cy="30%" r="70%">'
+            f'<stop offset="0%" stop-color="{light_c}" />'
+            f'<stop offset="55%" stop-color="{hex_c}" />'
+            f'<stop offset="100%" stop-color="{dark_c}" />'
+            f"</radialGradient>"
+        )
+    defs_parts.append("</defs>")
+
     elements: List[str] = [
         f'<svg id="phylotree-svg" xmlns="http://www.w3.org/2000/svg" '
         f'viewBox="0 0 {width} {height}" width="100%" height="{height}" '
         f'class="phylotree-svg">',
+        *defs_parts,
+        '<g id="phylotree-world">',
     ]
 
     leaf_idx_counter = 0
@@ -244,7 +267,7 @@ def render_tree_svg(
             return _resolve_subtree_color(children[0])
         return "#0D9488"
 
-    def _draw_node(node: Dict[str, Any]) -> None:
+    def _draw_node(node: Dict[str, Any], depth: int = 0) -> None:
         nonlocal leaf_idx_counter
         nx = _scale_x(float(node["x_dist"]))
         ny = _scale_y(float(node["y_pos"]))
@@ -254,53 +277,89 @@ def render_tree_svg(
             cx = _scale_x(float(child["x_dist"]))
             cy = _scale_y(float(child["y_pos"]))
             branch_hex = _resolve_subtree_color(child)
+            span_x = cx - nx
+            c1x = round(nx + span_x * 0.48, 2)
+            c2x = round(nx + span_x * 0.52, 2)
+            stroke_w = round(max(1.6, 2.6 - depth * 0.25), 2)
+
             elements.append(
-                f'<line class="tree-branch-edge" data-branch-color="{branch_hex}" '
-                f'x1="{nx}" y1="{ny}" x2="{nx}" y2="{cy}" '
-                f'stroke="{branch_hex}" stroke-opacity="0.52" stroke-width="1.75" />'
+                f'<path class="tree-branch-edge" data-branch-color="{branch_hex}" '
+                f'd="M {nx} {ny} C {c1x} {ny}, {c2x} {cy}, {cx} {cy}" '
+                f'fill="none" stroke="{branch_hex}" stroke-opacity="0.72" '
+                f'stroke-width="{stroke_w}" stroke-linecap="round" />'
             )
-            elements.append(
-                f'<line class="tree-branch-edge" data-branch-color="{branch_hex}" '
-                f'x1="{nx}" y1="{cy}" x2="{cx}" y2="{cy}" '
-                f'stroke="{branch_hex}" stroke-opacity="0.52" stroke-width="1.75" />'
-            )
+
             branch_len = float(child.get("length", 0.0))
-            if branch_len > 0:
-                mid_x = round((nx + cx) / 2.0, 2)
+            # Only stamp numeric branch length when horizontal span avoids crowding
+            if branch_len > 0 and span_x >= 44.0:
+                mid_x = round(nx + span_x * 0.56, 2)
+                mid_y = round(cy - 9.5 if abs(cy - ny) < 8 else (ny + cy) * 0.5 - 6.0, 2)
+                lbl_text = f"{branch_len:.3f}"
+                pill_w = 38
                 elements.append(
-                    f'<text class="tree-branch-label" x="{mid_x}" y="{cy - 5}" text-anchor="middle" '
-                    f'font-size="10" fill="var(--text-secondary, #787774)" '
-                    f'font-family="IBM Plex Mono, monospace">'
-                    f"{branch_len:.3f}</text>"
+                    f'<g class="tree-branch-label-group">'
+                    f'<rect x="{mid_x - pill_w / 2:.1f}" y="{mid_y - 9.5:.1f}" width="{pill_w}" height="14" rx="4" '
+                    f'fill="var(--bg-surface, #FFFFFF)" fill-opacity="0.90" '
+                    f'stroke="var(--border-color, #E7E5E4)" stroke-width="0.75" />'
+                    f'<text class="tree-branch-label" x="{mid_x}" y="{mid_y + 0.5:.1f}" text-anchor="middle" '
+                    f'font-size="9.5" fill="var(--text-secondary, #787774)" '
+                    f'font-family="IBM Plex Mono, monospace">{lbl_text}</text>'
+                    f"</g>"
                 )
-            _draw_node(child)
+            _draw_node(child, depth + 1)
 
         if node.get("is_leaf"):
             leaf_name = str(node.get("name", "Leaf"))
-            escaped_name = html.escape(leaf_name)
+            short_name = leaf_name.split("|")[-1]
+            escaped_full = html.escape(leaf_name)
+            escaped_short = html.escape(short_name)
             color = (
                 node_colors[leaf_name]
                 if (node_colors and leaf_name in node_colors)
                 else SEMANTIC_SERIES_PALETTE[leaf_idx_counter % len(SEMANTIC_SERIES_PALETTE)]
             )
+            grad_ref = f"url(#{color_grad_id.get(color, 'treeNodeGrad0')})"
             leaf_idx_counter += 1
             elements.append(
-                f'<g class="tree-leaf-node" data-seq-id="{escaped_name}" '
+                f'<g class="tree-leaf-node" data-seq-id="{escaped_full}" '
                 f'data-node-color="{color}" style="cursor:pointer;">'
-                f'<circle class="tree-leaf-circle" cx="{nx}" cy="{ny}" r="5.5" '
-                f'fill="{color}" stroke="var(--bg-surface, #FFFFFF)" stroke-width="1.5" />'
-                f'<text class="tree-leaf-text" x="{nx + 10}" y="{ny + 4}" font-size="11.5" font-weight="500" '
-                f'font-family="IBM Plex Mono, monospace" fill="var(--text-primary, #1C1917)">{escaped_name}</text>'
+                f'<circle cx="{nx}" cy="{ny}" r="9.5" fill="{color}" fill-opacity="0.14" />'
+                f'<circle class="tree-leaf-circle" cx="{nx}" cy="{ny}" r="6.0" '
+                f'fill="{grad_ref}" stroke="var(--bg-surface, #FFFFFF)" stroke-width="1.6" />'
+                f'<text class="tree-leaf-text" x="{nx + 14}" y="{ny + 4}" font-size="11.5" font-weight="500" '
+                f'font-family="IBM Plex Mono, monospace" fill="var(--text-primary, #1C1917)">{escaped_short}</text>'
                 f"</g>"
             )
         else:
             elements.append(
-                f'<circle class="tree-internal-node" cx="{nx}" cy="{ny}" r="3" '
-                f'fill="var(--text-secondary, #787774)" />'
+                f'<g class="tree-internal-node-group">'
+                f'<circle class="tree-internal-node" cx="{nx}" cy="{ny}" r="3.6" '
+                f'fill="var(--bg-surface, #FFFFFF)" stroke="var(--text-secondary, #787774)" stroke-width="1.5" />'
+                f"</g>"
             )
 
-    _draw_node(layout["root"])
-    elements.append("</svg>")
+    _draw_node(layout["root"], 0)
+
+    # Evolutionary distance scale bar
+    nice_unit = 0.1 if max_dist >= 0.25 else (0.05 if max_dist >= 0.1 else 0.02)
+    bar_w = max(28.0, round((nice_unit / max_dist) * plot_width, 2))
+    sb_x = left_pad
+    sb_y = height - 18
+    elements.append(
+        f'<g class="tree-scale-bar">'
+        f'<line x1="{sb_x}" y1="{sb_y}" x2="{sb_x + bar_w:.1f}" y2="{sb_y}" '
+        f'stroke="var(--text-secondary, #787774)" stroke-width="1.5" />'
+        f'<line x1="{sb_x}" y1="{sb_y - 3.5}" x2="{sb_x}" y2="{sb_y + 3.5}" '
+        f'stroke="var(--text-secondary, #787774)" stroke-width="1.5" />'
+        f'<line x1="{sb_x + bar_w:.1f}" y1="{sb_y - 3.5}" x2="{sb_x + bar_w:.1f}" y2="{sb_y + 3.5}" '
+        f'stroke="var(--text-secondary, #787774)" stroke-width="1.5" />'
+        f'<text x="{sb_x + bar_w + 8:.1f}" y="{sb_y + 3.5}" font-size="10" '
+        f'font-family="IBM Plex Mono, monospace" fill="var(--text-secondary, #787774)">'
+        f"{nice_unit:.2f} subst./site</text>"
+        f"</g>"
+    )
+
+    elements.append("</g></svg>")
     return "\n".join(elements)
 
 
@@ -344,7 +403,7 @@ def generate_matrix_and_tree_component_html(tree_svg: str) -> str:
     <div class="pane-header">
       <div class="pane-heading-group">
         <h2 class="pane-title">Pairwise Identity Matrix</h2>
-        <p class="pane-subtitle">Symmetric N x N homology heatmap across four sequence identity definitions</p>
+        <p class="pane-subtitle">Interactive vector homology heatmap with cursor-anchored zoom and adaptive cell telemetry</p>
       </div>
       <div class="toolbar-controls">
         <label class="control-label" for="pim-metric-select">Denominator
@@ -355,6 +414,11 @@ def generate_matrix_and_tree_component_html(tree_svg: str) -> str:
             <option value="external">Clustal Omega PIM</option>
           </select>
         </label>
+        <div class="zoom-ctrl-group" role="group" aria-label="Matrix Zoom Controls">
+          <button id="pim-zoom-out-btn" type="button" class="zoom-icon-btn" title="Zoom Out Matrix" aria-label="Zoom Out Matrix">-</button>
+          <button id="pim-zoom-in-btn" type="button" class="zoom-icon-btn" title="Zoom In Matrix" aria-label="Zoom In Matrix">+</button>
+          <button id="pim-zoom-fit-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Reset Matrix View" aria-label="Reset Matrix View">Fit</button>
+        </div>
         <button id="export-pim-csv-btn" type="button" class="action-btn action-btn-secondary">CSV</button>
         <button id="export-pim-json-btn" type="button" class="action-btn action-btn-secondary">JSON</button>
       </div>
@@ -376,9 +440,15 @@ def generate_matrix_and_tree_component_html(tree_svg: str) -> str:
       </div>
     </div>
 
-    <div id="pim-heatmap-container" class="pim-heatmap-container"></div>
+    <div id="pim-heatmap-container" class="viewport-stage viewport-stage-matrix">
+      <svg id="pim-heatmap-svg" viewBox="0 0 640 360" preserveAspectRatio="xMidYMid meet"></svg>
+      <div class="viewport-hud">
+        <span>Scroll: Focal Zoom | Drag: Pan | Click Tile: Highlight</span>
+        <span id="pim-zoom-hud" class="hud-pill">100% · Standard</span>
+      </div>
+    </div>
     <div id="pim-tooltip" class="pane-substrip">
-      Hover or click any matrix cell to inspect pairwise residue matches, terminal gaps, and denominator-specific identity scores.
+      Hover or click any matrix tile to inspect pairwise residue matches, terminal gaps, and denominator-specific identity scores.
     </div>
   </section>
 
@@ -386,11 +456,28 @@ def generate_matrix_and_tree_component_html(tree_svg: str) -> str:
     <div class="pane-header">
       <div class="pane-heading-group">
         <h2 class="pane-title">Phylogenetic Guide Tree</h2>
-        <p class="pane-subtitle">Newick hierarchical phylogram with evolutionary branch distances; click leaf nodes to highlight homologs</p>
+        <p class="pane-subtitle">Interactive Newick phylogram with clade illumination, cursor-anchored zoom, and adaptive labels</p>
+      </div>
+      <div class="toolbar-controls">
+        <label class="control-label" for="tree-style-select">Branch Style
+          <select id="tree-style-select" class="control-input">
+            <option value="curved" selected>Curved Phylogram</option>
+            <option value="orthogonal">Orthogonal Cladogram</option>
+          </select>
+        </label>
+        <div class="zoom-ctrl-group" role="group" aria-label="Tree Zoom Controls">
+          <button id="tree-zoom-out-btn" type="button" class="zoom-icon-btn" title="Zoom Out Tree" aria-label="Zoom Out Tree">-</button>
+          <button id="tree-zoom-in-btn" type="button" class="zoom-icon-btn" title="Zoom In Tree" aria-label="Zoom In Tree">+</button>
+          <button id="tree-zoom-fit-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Reset Tree View" aria-label="Reset Tree View">Fit</button>
+        </div>
       </div>
     </div>
-    <div id="phylotree-container" class="phylotree-container">
+    <div id="phylotree-container" class="viewport-stage viewport-stage-tree">
       {tree_svg}
+      <div class="viewport-hud">
+        <span>Scroll: Focal Zoom | Drag: Pan | Double-Click: Focus Clade</span>
+        <span id="tree-zoom-hud" class="hud-pill">100% · Standard</span>
+      </div>
     </div>
     <details class="newick-raw-details">
       <summary>Raw Newick Topology String</summary>

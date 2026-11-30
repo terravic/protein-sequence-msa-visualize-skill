@@ -343,48 +343,75 @@ def _hex_to_rgba(hex_code: str, alpha: float) -> str:
     return f"rgba({r}, {g}, {b}, {alpha:.2f})"
 
 
+def _interpolate_hex(hex_a: str, hex_b: str, t: float) -> str:
+    ratio = max(0.0, min(1.0, t))
+    ha = hex_a.lstrip("#")
+    hb = hex_b.lstrip("#")
+    ra, ga, ba = int(ha[0:2], 16), int(ha[2:4], 16), int(ha[4:6], 16)
+    rb, gb, bb = int(hb[0:2], 16), int(hb[2:4], 16), int(hb[4:6], 16)
+    r = round(ra + (rb - ra) * ratio)
+    g = round(ga + (gb - ga) * ratio)
+    b = round(ba + (bb - ba) * ratio)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
 def compute_deterministic_3d_nodes(
     sequences: List[Dict[str, Any]],
     identity_matrices: Dict[str, Any],
     node_states: List[Dict[str, Any]],
+    input_profiles: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Compute deterministic 3D spring-embedded homology coordinates."""
+    """Compute anti-crowding deterministic 3D spring-embedded homology coordinates."""
     n = len(sequences)
     if n == 0:
         return []
     state_map = {s["id"]: s for s in node_states}
+    profile_map = {p["id"]: p for p in (input_profiles or [])}
     nodes: List[Dict[str, Any]] = []
+    # Golden-angle spherical Fibonacci seeding prevents collinear/eclipsed initial positions
+    golden_angle = math.pi * (3.0 - math.sqrt(5.0))
     for i, seq in enumerate(sequences):
-        angle = (2.0 * math.pi * i) / max(1, n)
-        radius = 112.0
+        y_unit = 1.0 - (2.0 * (i + 0.5) / max(1, n))
+        ring_r = math.sqrt(max(0.05, 1.0 - y_unit * y_unit))
+        theta = golden_angle * i + 0.35
+        radius = 132.0
         st = state_map.get(str(seq["id"]), {})
+        prof = profile_map.get(str(seq["id"]), {})
         nodes.append(
             {
                 "index": i,
                 "id": str(seq["id"]),
                 "label": str(seq["id"]).split("|")[-1],
                 "length": int(seq.get("unaligned_length", 0)),
-                "x": math.cos(angle) * radius,
-                "y": (1.0 if i % 2 == 0 else -1.0) * 38.0 + (i - (n - 1) / 2.0) * 16.0,
-                "z": math.sin(angle) * radius,
+                "x": math.cos(theta) * ring_r * radius,
+                "y": y_unit * radius * 0.72,
+                "z": math.sin(theta) * ring_r * radius,
                 "vx": 0.0,
                 "vy": 0.0,
                 "vz": 0.0,
                 "color": st.get("color", "#0D9488"),
                 "category": st.get("category", "NOMINAL"),
+                "severity": st.get("severity", "nominal"),
+                "max_pairwise_identity": float(st.get("max_pairwise_identity", 0.0)),
+                "mean_pairwise_identity": float(st.get("mean_pairwise_identity", 0.0)),
+                "gravy_hydropathy": float(prof.get("gravy_hydropathy", 0.0)),
+                "composition_pct": prof.get(
+                    "composition_pct",
+                    {"hydrophobic": 40.0, "polar": 20.0, "basic": 15.0, "acidic": 15.0, "special": 10.0},
+                ),
             }
         )
 
     mat = identity_matrices.get("coverage") or identity_matrices.get("global") or []
-    for _ in range(120):
+    for _ in range(160):
         for i in range(n):
             for j in range(i + 1, n):
                 dx = nodes[j]["x"] - nodes[i]["x"]
                 dy = nodes[j]["y"] - nodes[i]["y"]
                 dz = nodes[j]["z"] - nodes[i]["z"]
-                dist_sq = dx * dx + dy * dy + dz * dz + 10.0
+                dist_sq = dx * dx + dy * dy + dz * dz + 16.0
                 dist = math.sqrt(dist_sq)
-                f_rep = 4200.0 / dist_sq
+                f_rep = 8200.0 / dist_sq
                 rx, ry, rz = (dx / dist) * f_rep, (dy / dist) * f_rep, (dz / dist) * f_rep
                 nodes[i]["vx"] -= rx
                 nodes[i]["vy"] -= ry
@@ -394,9 +421,9 @@ def compute_deterministic_3d_nodes(
                 nodes[j]["vz"] += rz
 
                 ident = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 20.0
-                target_dist = max(56.0, 212.0 - ident * 1.45)
+                target_dist = max(104.0, 248.0 - ident * 1.45)
                 diff = dist - target_dist
-                f_attr = 0.02 * diff
+                f_attr = 0.018 * diff
                 ax, ay, az = (dx / dist) * f_attr, (dy / dist) * f_attr, (dz / dist) * f_attr
                 nodes[i]["vx"] += ax
                 nodes[i]["vy"] += ay
@@ -406,12 +433,68 @@ def compute_deterministic_3d_nodes(
                 nodes[j]["vz"] -= az
 
         for i in range(n):
-            nodes[i]["vx"] = (nodes[i]["vx"] - nodes[i]["x"] * 0.008) * 0.80
-            nodes[i]["vy"] = (nodes[i]["vy"] - nodes[i]["y"] * 0.008) * 0.80
-            nodes[i]["vz"] = (nodes[i]["vz"] - nodes[i]["z"] * 0.008) * 0.80
-            nodes[i]["x"] = round(nodes[i]["x"] + nodes[i]["vx"], 3)
-            nodes[i]["y"] = round(nodes[i]["y"] + nodes[i]["vy"], 3)
-            nodes[i]["z"] = round(nodes[i]["z"] + nodes[i]["vz"], 3)
+            nodes[i]["vx"] = (nodes[i]["vx"] - nodes[i]["x"] * 0.009) * 0.78
+            nodes[i]["vy"] = (nodes[i]["vy"] - nodes[i]["y"] * 0.009) * 0.78
+            nodes[i]["vz"] = (nodes[i]["vz"] - nodes[i]["z"] * 0.009) * 0.78
+            nodes[i]["x"] += nodes[i]["vx"]
+            nodes[i]["y"] += nodes[i]["vy"]
+            nodes[i]["z"] += nodes[i]["vz"]
+
+    # Explicit post-pass anti-crowding minimum 3D separation guard
+    min_sep = 92.0 if n <= 12 else max(62.0, 108.0 - n * 1.8)
+    for _ in range(36):
+        moved = False
+        for i in range(n):
+            for j in range(i + 1, n):
+                dx = nodes[j]["x"] - nodes[i]["x"]
+                dy = nodes[j]["y"] - nodes[i]["y"]
+                dz = nodes[j]["z"] - nodes[i]["z"]
+                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                if dist < min_sep:
+                    moved = True
+                    if dist < 1e-4:
+                        dx, dy, dz, dist = 1.0, 0.35, 0.45, math.sqrt(1.0 + 0.1225 + 0.2025)
+                    push = (min_sep - dist) * 0.52
+                    ux, uy, uz = dx / dist, dy / dist, dz / dist
+                    nodes[i]["x"] -= ux * push
+                    nodes[i]["y"] -= uy * push
+                    nodes[i]["z"] -= uz * push
+                    nodes[j]["x"] += ux * push
+                    nodes[j]["y"] += uy * push
+                    nodes[j]["z"] += uz * push
+        if not moved:
+            break
+
+    # Re-center centroid and normalize bounding radius cleanly
+    cx = sum(nd["x"] for nd in nodes) / n
+    cy = sum(nd["y"] for nd in nodes) / n
+    cz = sum(nd["z"] for nd in nodes) / n
+    for nd in nodes:
+        nd["x"] -= cx
+        nd["y"] -= cy
+        nd["z"] -= cz
+
+    max_r = max((math.sqrt(nd["x"] ** 2 + nd["y"] ** 2 + nd["z"] ** 2) for nd in nodes), default=1.0)
+    target_r = 134.0 if n <= 10 else min(175.0, 118.0 + n * 3.5)
+    if max_r > 1e-3:
+        scale_r = target_r / max_r
+        # Keep minimum separation above threshold even after scaling
+        if n > 1:
+            min_actual = min(
+                math.sqrt(
+                    (nodes[i]["x"] - nodes[j]["x"]) ** 2
+                    + (nodes[i]["y"] - nodes[j]["y"]) ** 2
+                    + (nodes[i]["z"] - nodes[j]["z"]) ** 2
+                )
+                for i in range(n)
+                for j in range(i + 1, n)
+            )
+            if min_actual > 1e-3 and min_actual * scale_r < min_sep * 0.92:
+                scale_r = max(scale_r, (min_sep * 0.95) / min_actual)
+        for nd in nodes:
+            nd["x"] = round(nd["x"] * scale_r, 3)
+            nd["y"] = round(nd["y"] * scale_r, 3)
+            nd["z"] = round(nd["z"] * scale_r, 3)
 
     for nd in nodes:
         nd.pop("vx", None)
@@ -420,76 +503,458 @@ def compute_deterministic_3d_nodes(
     return nodes
 
 
+def _svg_arc_path(cx: float, cy: float, r: float, a0: float, a1: float) -> str:
+    """Return an SVG circular arc path command from angle a0 to a1 (radians)."""
+    x0 = cx + math.cos(a0) * r
+    y0 = cy + math.sin(a0) * r
+    x1 = cx + math.cos(a1) * r
+    y1 = cy + math.sin(a1) * r
+    large = 1 if (a1 - a0) > math.pi else 0
+    return f"M {x0:.1f} {y0:.1f} A {r:.1f} {r:.1f} 0 {large} 1 {x1:.1f} {y1:.1f}"
+
+
+def _render_ssr_3d_node_glyph(
+    nd: Dict[str, Any],
+    grad_id: str,
+) -> List[str]:
+    """Render a role-distinct faceted 3D molecular SVG glyph with biochemical ring."""
+    sx = float(nd["sx"])
+    sy = float(nd["sy"])
+    r = float(nd["sr"])
+    hex_c = str(nd["color"])
+    sev = str(nd.get("severity", "nominal"))
+
+    light_c = _interpolate_hex(hex_c, "#FFFFFF", 0.48)
+    bright_c = _interpolate_hex(hex_c, "#FFFFFF", 0.24)
+    deep_c = _interpolate_hex(hex_c, "#0D0E11", 0.26)
+    shadow_c = _interpolate_hex(hex_c, "#0D0E11", 0.48)
+
+    parts: List[str] = [
+        f'<g class="node-3d-glyph" data-seq-id="{html.escape(str(nd["id"]))}" data-severity="{html.escape(sev)}">'
+    ]
+
+    # Subtle outer 5-class biochemical composition arc ring
+    comp = nd.get("composition_pct") or {}
+    comp_items = [
+        (float(comp.get("hydrophobic", 0.0)), "#0D9488"),
+        (float(comp.get("polar", 0.0)), "#059669"),
+        (float(comp.get("basic", 0.0)), "#4F46E5"),
+        (float(comp.get("acidic", 0.0)), "#E11D48"),
+        (float(comp.get("special", 0.0)), "#D97706"),
+    ]
+    comp_total = sum(v for v, _ in comp_items)
+    if comp_total > 0:
+        ring_r = r + 5.2
+        angle = -math.pi / 2.0
+        gap = 0.06
+        for val, col_hex in comp_items:
+            span = (val / comp_total) * (2.0 * math.pi)
+            if span > gap * 1.4:
+                d_arc = _svg_arc_path(sx, sy, ring_r, angle + gap * 0.5, angle + span - gap * 0.5)
+                parts.append(
+                    f'<path d="{d_arc}" fill="none" stroke="{col_hex}" '
+                    f'stroke-width="2.1" stroke-opacity="0.78" stroke-linecap="round" />'
+                )
+            angle += span
+
+    if sev == "validated":
+        # Back half of tilted equatorial orbital ring
+        rx_o, ry_o = r * 1.56, r * 0.52
+        parts.append(
+            f'<path d="M {sx - rx_o:.1f} {sy:.1f} A {rx_o:.1f} {ry_o:.1f} -18 0 1 {sx + rx_o:.1f} {sy:.1f}" '
+            f'fill="none" stroke="{hex_c}" stroke-width="1.5" stroke-opacity="0.46" '
+            f'transform="rotate(-18 {sx:.1f} {sy:.1f})" />'
+        )
+        # Faceted 6-plane octahedral crystal core
+        top = (sx, sy - r * 1.15)
+        bot = (sx, sy + r * 1.15)
+        lft = (sx - r * 0.98, sy)
+        rgt = (sx + r * 0.98, sy)
+        mid = (sx - r * 0.16, sy - r * 0.10)
+        facets = [
+            ((top, lft, mid), light_c),
+            ((top, mid, rgt), bright_c),
+            ((lft, bot, mid), hex_c),
+            ((mid, bot, rgt), deep_c),
+        ]
+        for pts, fcol in facets:
+            pts_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
+            parts.append(
+                f'<polygon points="{pts_str}" fill="{fcol}" '
+                f'stroke="var(--bg-surface, #FFFFFF)" stroke-width="0.9" stroke-linejoin="round" />'
+            )
+        # Front half of tilted orbital ring + specular crown glint
+        parts.append(
+            f'<path d="M {sx - rx_o:.1f} {sy:.1f} A {rx_o:.1f} {ry_o:.1f} -18 0 0 {sx + rx_o:.1f} {sy:.1f}" '
+            f'fill="none" stroke="{light_c}" stroke-width="1.8" stroke-opacity="0.88" '
+            f'transform="rotate(-18 {sx:.1f} {sy:.1f})" />'
+        )
+        parts.append(
+            f'<circle cx="{mid[0]:.1f}" cy="{mid[1]:.1f}" r="{max(2.0, r * 0.16):.1f}" '
+            f'fill="#FFFFFF" fill-opacity="0.82" />'
+        )
+    elif sev == "comparison":
+        # Faceted hexagonal bipyramid crystal (paralog group)
+        top = (sx, sy - r * 1.12)
+        bot = (sx, sy + r * 1.12)
+        ul = (sx - r * 0.96, sy - r * 0.22)
+        ml = (sx - r * 0.34, sy + r * 0.14)
+        mr = (sx + r * 0.42, sy + r * 0.08)
+        ur = (sx + r * 0.96, sy - r * 0.24)
+        facets = [
+            ((top, ul, ml), light_c),
+            ((top, ml, mr), bright_c),
+            ((top, mr, ur), hex_c),
+            ((ul, bot, ml), hex_c),
+            ((ml, bot, mr), deep_c),
+            ((mr, bot, ur), shadow_c),
+        ]
+        for pts, fcol in facets:
+            pts_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
+            parts.append(
+                f'<polygon points="{pts_str}" fill="{fcol}" '
+                f'stroke="var(--bg-surface, #FFFFFF)" stroke-width="0.8" stroke-linejoin="round" />'
+            )
+    elif sev == "warning":
+        # Beveled rhombic diamond with drift halo
+        outer = [
+            (sx, sy - r * 1.12),
+            (sx + r * 1.06, sy),
+            (sx, sy + r * 1.12),
+            (sx - r * 1.06, sy),
+        ]
+        inner = [
+            (sx, sy - r * 0.56),
+            (sx + r * 0.54, sy),
+            (sx, sy + r * 0.56),
+            (sx - r * 0.54, sy),
+        ]
+        bevels = [
+            ((outer[0], outer[1], inner[1], inner[0]), bright_c),
+            ((outer[1], outer[2], inner[2], inner[1]), deep_c),
+            ((outer[2], outer[3], inner[3], inner[2]), shadow_c),
+            ((outer[3], outer[0], inner[0], inner[3]), light_c),
+        ]
+        for pts, fcol in bevels:
+            pts_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
+            parts.append(
+                f'<polygon points="{pts_str}" fill="{fcol}" '
+                f'stroke="var(--bg-surface, #FFFFFF)" stroke-width="0.7" stroke-linejoin="round" />'
+            )
+        inner_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in inner)
+        parts.append(
+            f'<polygon points="{inner_str}" fill="url(#{grad_id})" '
+            f'stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="0.8" />'
+        )
+    elif sev == "critical":
+        # Spiked hex-star / triangular prism beacon for distant outliers
+        star_pts: List[Tuple[float, float]] = []
+        for k in range(12):
+            ang = -math.pi / 2.0 + (k * math.pi / 6.0)
+            rad = (r * 1.16) if (k % 2 == 0) else (r * 0.62)
+            star_pts.append((sx + math.cos(ang) * rad, sy + math.sin(ang) * rad))
+        star_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in star_pts)
+        parts.append(
+            f'<polygon points="{star_str}" fill="url(#{grad_id})" '
+            f'stroke="var(--bg-surface, #FFFFFF)" stroke-width="1.2" stroke-linejoin="round" />'
+        )
+        tri_pts = [
+            (sx, sy - r * 0.58),
+            (sx + r * 0.50, sy + r * 0.34),
+            (sx - r * 0.50, sy + r * 0.34),
+        ]
+        tri_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in tri_pts)
+        parts.append(
+            f'<polygon points="{tri_str}" fill="{light_c}" fill-opacity="0.72" '
+            f'stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="0.7" />'
+        )
+    else:
+        # Primary Homolog: shaded molecular sphere wrapped by a 3D helical ribbon band
+        parts.append(
+            f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="{r:.1f}" '
+            f'fill="url(#{grad_id})" stroke="var(--bg-surface, #FFFFFF)" stroke-width="1.6" />'
+        )
+        parts.append(
+            f'<path d="M {sx - r * 0.94:.1f} {sy + r * 0.16:.1f} '
+            f'Q {sx:.1f} {sy - r * 0.58:.1f} {sx + r * 0.94:.1f} {sy - r * 0.14:.1f}" '
+            f'fill="none" stroke="{light_c}" stroke-width="{max(2.0, r * 0.22):.1f}" '
+            f'stroke-opacity="0.72" stroke-linecap="round" />'
+        )
+        parts.append(
+            f'<ellipse cx="{sx - r * 0.30:.1f}" cy="{sy - r * 0.32:.1f}" '
+            f'rx="{r * 0.28:.1f}" ry="{r * 0.16:.1f}" fill="#FFFFFF" fill-opacity="0.42" />'
+        )
+
+    parts.append("</g>")
+    return parts
+
+
 def render_initial_3d_network_svg(
     nodes_3d: List[Dict[str, Any]],
     identity_matrices: Dict[str, Any],
     width: int = 640,
-    height: int = 380,
+    height: int = 440,
 ) -> str:
-    """Pre-render the initial uncluttered 3D homology network SVG frame using DESIGN.md palette."""
+    """Pre-render a sophisticated, shaded 3D molecular homology network SVG frame (SSR & fallback)."""
     n = len(nodes_3d)
     if n == 0:
         return ""
 
     mat = identity_matrices.get("coverage") or identity_matrices.get("global") or []
-    rot_x, rot_y = 0.30, -0.46
+    rot_x, rot_y = 0.32, -0.44
     cos_y, sin_y = math.cos(rot_y), math.sin(rot_y)
     cos_x, sin_x = math.cos(rot_x), math.sin(rot_x)
 
-    projected: List[Dict[str, Any]] = []
-    for nd in nodes_3d:
-        x, y, z = float(nd["x"]), float(nd["y"]), float(nd["z"])
+    def _proj(x: float, y: float, z: float) -> Tuple[float, float, float, float]:
         x1 = x * cos_y - z * sin_y
         z1 = z * cos_y + x * sin_y
         y2 = y * cos_x - z1 * sin_x
         z2 = z1 * cos_x + y * sin_x
-        scale = 420.0 / max(80.0, 420.0 + z2)
+        scale = 440.0 / max(90.0, 480.0 + z2)
+        return width / 2.0 + x1 * scale, height / 2.0 + y2 * scale, z2, scale
+
+    floor_y = max((float(nd["y"]) for nd in nodes_3d), default=80.0) + 46.0
+    lengths = [int(nd.get("length", 100)) for nd in nodes_3d]
+    min_len = min(lengths) if lengths else 100
+    max_len = max(lengths) if lengths else 100
+    len_span = max(1, max_len - min_len)
+
+    # Build radial 3D sphere/core shading gradients and bond gradients
+    defs: List[str] = ["<defs>"]
+    unique_colors = sorted({str(nd["color"]) for nd in nodes_3d})
+    sphere_grad_map: Dict[str, str] = {}
+    for c_idx, hex_c in enumerate(unique_colors):
+        gid = f"init3dSphere{c_idx}"
+        sphere_grad_map[hex_c] = gid
+        spec_c = _interpolate_hex(hex_c, "#FFFFFF", 0.58)
+        mid_c = hex_c
+        shade_c = _interpolate_hex(hex_c, "#0D0E11", 0.42)
+        defs.append(
+            f'<radialGradient id="{gid}" cx="32%" cy="28%" r="72%">'
+            f'<stop offset="0%" stop-color="{spec_c}" />'
+            f'<stop offset="46%" stop-color="{mid_c}" />'
+            f'<stop offset="100%" stop-color="{shade_c}" />'
+            f"</radialGradient>"
+        )
+
+    projected: List[Dict[str, Any]] = []
+    for nd in nodes_3d:
+        sx, sy, z2, scale = _proj(float(nd["x"]), float(nd["y"]), float(nd["z"]))
+        fx, fy, _, fscale = _proj(float(nd["x"]), floor_y, float(nd["z"]))
+        len_ratio = (int(nd.get("length", min_len)) - min_len) / len_span
+        base_r = 14.5 + len_ratio * 4.5
         projected.append(
             {
                 **nd,
-                "sx": width / 2.0 + x1 * scale,
-                "sy": height / 2.0 + y2 * scale,
+                "sx": sx,
+                "sy": sy,
+                "fx": fx,
+                "fy": fy,
                 "depth": z2,
-                "sr": max(8, round(12.5 * scale)),
+                "scale": scale,
+                "sr": max(10.5, round(base_r * scale, 1)),
+                "fscale": fscale,
             }
         )
 
-    svg_parts: List[str] = []
+    # Collect above-threshold edges + nearest-neighbor tether for any otherwise-isolated node
+    threshold = 15.0
+    connected_counts = [0] * n
+    edge_specs: List[Tuple[int, int, float, bool]] = []
     for i in range(n):
         for j in range(i + 1, n):
             ident = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 0.0
-            if ident < 15.0:
-                continue
-            alpha = min(0.76, max(0.20, ident / 95.0))
-            edge_hex = projected[j]["color"]
-            stroke_rgba = _hex_to_rgba(edge_hex, alpha)
-            stroke_w = max(1.1, ident / 24.0)
-            svg_parts.append(
-                f'<line x1="{projected[i]["sx"]:.1f}" y1="{projected[i]["sy"]:.1f}" '
-                f'x2="{projected[j]["sx"]:.1f}" y2="{projected[j]["sy"]:.1f}" '
-                f'stroke="{stroke_rgba}" stroke-width="{stroke_w:.2f}" />'
+            if ident >= threshold:
+                edge_specs.append((i, j, ident, False))
+                connected_counts[i] += 1
+                connected_counts[j] += 1
+
+    existing_pairs = {(min(a, b), max(a, b)) for a, b, _, _ in edge_specs}
+    for i in range(n):
+        if connected_counts[i] == 0 and n > 1:
+            best_j, best_id = -1, -1.0
+            for j in range(n):
+                if i == j:
+                    continue
+                val = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 0.0
+                if val > best_id:
+                    best_id, best_j = val, j
+            if best_j >= 0:
+                pair_key = (min(i, best_j), max(i, best_j))
+                if pair_key not in existing_pairs:
+                    edge_specs.append((pair_key[0], pair_key[1], best_id, True))
+                    existing_pairs.add(pair_key)
+
+    edge_svg: List[str] = []
+    edge_badge_svg: List[str] = []
+    for i, j, ident, is_tether in edge_specs:
+        p_i = projected[i]
+        p_j = projected[j]
+        egid = f"init3dEdge_{i}_{j}"
+        defs.append(
+            f'<linearGradient id="{egid}" gradientUnits="userSpaceOnUse" '
+            f'x1="{p_i["sx"]:.1f}" y1="{p_i["sy"]:.1f}" x2="{p_j["sx"]:.1f}" y2="{p_j["sy"]:.1f}">'
+            f'<stop offset="0%" stop-color="{p_i["color"]}" />'
+            f'<stop offset="100%" stop-color="{p_j["color"]}" />'
+            f"</linearGradient>"
+        )
+        mx3 = (float(nodes_3d[i]["x"]) + float(nodes_3d[j]["x"])) * 0.5
+        my3 = (float(nodes_3d[i]["y"]) + float(nodes_3d[j]["y"])) * 0.5
+        mz3 = (float(nodes_3d[i]["z"]) + float(nodes_3d[j]["z"])) * 0.5
+        mlen = max(1.0, math.sqrt(mx3 * mx3 + my3 * my3 + mz3 * mz3))
+        arch = 22.0 + ((i + j) % 3) * 8.0
+        cx, cy, _, _ = _proj(
+            mx3 + (mx3 / mlen) * arch,
+            my3 - 12.0,
+            mz3 + (mz3 / mlen) * arch,
+        )
+        d_curve = f'M {p_i["sx"]:.1f} {p_i["sy"]:.1f} Q {cx:.1f} {cy:.1f} {p_j["sx"]:.1f} {p_j["sy"]:.1f}'
+
+        if is_tether:
+            edge_svg.append(
+                f'<path class="edge-3d-ribbon" d="{d_curve}" fill="none" stroke="url(#{egid})" '
+                f'stroke-opacity="0.32" stroke-width="1.4" stroke-dasharray="2.5 4" stroke-linecap="round" />'
             )
-            mx = (projected[i]["sx"] + projected[j]["sx"]) / 2.0
-            my = (projected[i]["sy"] + projected[j]["sy"]) / 2.0
-            svg_parts.append(
-                f'<text x="{mx + 4.0:.1f}" y="{my - 3.0:.1f}" '
-                f'fill="var(--text-secondary, #787774)" font-size="10" '
+            continue
+
+        alpha = min(0.84, max(0.32, ident / 82.0))
+        core_w = max(1.6, min(4.6, 1.15 + ident / 18.0))
+        halo_w = core_w + (5.2 if ident >= 40.0 else 3.2)
+        dash_attr = ' stroke-dasharray="5 4"' if ident < 25.0 else ""
+
+        # Outer translucent homology halo ribbon
+        edge_svg.append(
+            f'<path class="edge-3d-halo" d="{d_curve}" fill="none" stroke="url(#{egid})" '
+            f'stroke-opacity="{alpha * 0.24:.2f}" stroke-width="{halo_w:.2f}" stroke-linecap="round" />'
+        )
+        # Inner core molecular bond filament
+        edge_svg.append(
+            f'<path class="edge-3d-ribbon" d="{d_curve}" fill="none" stroke="url(#{egid})" '
+            f'stroke-opacity="{alpha:.2f}" stroke-width="{core_w:.2f}" stroke-linecap="round"{dash_attr} />'
+        )
+        # Specular highlight spine on strong bonds (>= 40%)
+        if ident >= 40.0:
+            edge_svg.append(
+                f'<path d="{d_curve}" fill="none" stroke="#FFFFFF" '
+                f'stroke-opacity="0.48" stroke-width="1.05" stroke-linecap="round" />'
+            )
+        # Midpoint identity pill badge on notable bonds (>= 25%)
+        if ident >= 25.0:
+            bx = 0.25 * p_i["sx"] + 0.50 * cx + 0.25 * p_j["sx"]
+            by = 0.25 * p_i["sy"] + 0.50 * cy + 0.25 * p_j["sy"]
+            edge_badge_svg.append(
+                f'<g class="edge-3d-badge">'
+                f'<rect x="{bx - 21.0:.1f}" y="{by - 8.5:.1f}" width="42" height="17" rx="8.5" '
+                f'fill="var(--bg-surface, #FFFFFF)" fill-opacity="0.92" '
+                f'stroke="var(--border-color, #E7E5E4)" stroke-width="0.9" />'
+                f'<text x="{bx:.1f}" y="{by + 3.2:.1f}" text-anchor="middle" '
+                f'fill="var(--text-primary, #1C1917)" font-size="9.5" font-weight="600" '
                 f'font-family="IBM Plex Mono, monospace">{ident:.1f}%</text>'
+                f"</g>"
             )
+
+    defs.append("</defs>")
+
+    # Perspective polar reference floor stage (two concentric rings + subtle compass ticks)
+    floor_svg: List[str] = []
+    for ring_rad, dash, op in ((154.0, "4 4", 0.65), (92.0, "2 5", 0.42)):
+        ring_pts: List[str] = []
+        for k in range(40):
+            ang = (2.0 * math.pi * k) / 40.0
+            rx, ry, _, _ = _proj(math.cos(ang) * ring_rad, floor_y, math.sin(ang) * ring_rad)
+            ring_pts.append(f"{rx:.1f},{ry:.1f}")
+        floor_svg.append(
+            f'<polygon points="{" ".join(ring_pts)}" fill="none" '
+            f'stroke="var(--border-color, #E7E5E4)" stroke-width="1" '
+            f'stroke-dasharray="{dash}" stroke-opacity="{op:.2f}" />'
+        )
+    for ax_a, ax_b in (
+        ((-154.0, floor_y, 0.0), (154.0, floor_y, 0.0)),
+        ((0.0, floor_y, -154.0), (0.0, floor_y, 154.0)),
+    ):
+        p1x, p1y, _, _ = _proj(*ax_a)
+        p2x, p2y, _, _ = _proj(*ax_b)
+        floor_svg.append(
+            f'<line x1="{p1x:.1f}" y1="{p1y:.1f}" x2="{p2x:.1f}" y2="{p2y:.1f}" '
+            f'stroke="var(--border-color, #E7E5E4)" stroke-width="0.8" stroke-opacity="0.40" />'
+        )
+
+    for nd in projected:
+        sh_rx = max(8.0, nd["sr"] * 0.96)
+        sh_ry = max(3.2, sh_rx * 0.36)
+        floor_svg.append(
+            f'<line x1="{nd["sx"]:.1f}" y1="{nd["sy"] + nd["sr"] + 4.0:.1f}" '
+            f'x2="{nd["fx"]:.1f}" y2="{nd["fy"]:.1f}" '
+            f'stroke="var(--border-color, #E7E5E4)" stroke-width="0.9" stroke-dasharray="2 3" stroke-opacity="0.65" />'
+        )
+        floor_svg.append(
+            f'<ellipse cx="{nd["fx"]:.1f}" cy="{nd["fy"]:.1f}" rx="{sh_rx:.1f}" ry="{sh_ry:.1f}" '
+            f'fill="{nd["color"]}" fill-opacity="0.16" />'
+        )
+        floor_svg.append(
+            f'<circle cx="{nd["fx"]:.1f}" cy="{nd["fy"]:.1f}" r="2.1" '
+            f'fill="{nd["color"]}" fill-opacity="0.55" />'
+        )
+
+    # Depth-sorted faceted 3D glyphs + collision-free label pills
+    glyph_svg: List[str] = []
+    placed_boxes: List[Tuple[float, float, float, float]] = []
+    label_svg: List[str] = []
+
+    def _overlaps(box: Tuple[float, float, float, float]) -> bool:
+        x0, y0, x1, y1 = box
+        if x0 < 8 or y0 < 8 or x1 > width - 8 or y1 > height - 38:
+            return True
+        for px0, py0, px1, py1 in placed_boxes:
+            if not (x1 + 6 < px0 or x0 - 6 > px1 or y1 + 4 < py0 or y0 - 4 > py1):
+                return True
+        for other in projected:
+            ox, oy, orad = other["sx"], other["sy"], other["sr"] + 6.0
+            if not (x1 < ox - orad or x0 > ox + orad or y1 < oy - orad or y0 > oy + orad):
+                return True
+        return False
 
     for nd in sorted(projected, key=lambda item: item["depth"], reverse=True):
-        label_esc = html.escape(nd["label"])
-        svg_parts.append(
-            f'<circle cx="{nd["sx"]:.1f}" cy="{nd["sy"]:.1f}" r="{nd["sr"]}" '
-            f'fill="{nd["color"]}" stroke="var(--bg-surface, #FFFFFF)" stroke-width="2" />'
-        )
-        svg_parts.append(
-            f'<text x="{nd["sx"] + nd["sr"] + 6.0:.1f}" y="{nd["sy"] + 4.0:.1f}" '
-            f'fill="var(--text-primary, #1C1917)" font-size="11.5" font-weight="500" '
-            f'font-family="IBM Plex Mono, monospace">{label_esc} ({nd["length"]}aa)</text>'
-        )
+        gid = sphere_grad_map.get(str(nd["color"]), "init3dSphere0")
+        glyph_svg.extend(_render_ssr_3d_node_glyph(nd, gid))
 
-    return "\n".join(svg_parts)
+        lbl = str(nd["label"])
+        lbl_esc = html.escape(lbl)
+        pill_w = max(62.0, len(lbl) * 6.8 + 20.0)
+        pill_h = 21.0
+        r_pad = nd["sr"] + 8.5
+        candidates = [
+            (nd["sx"] + r_pad, nd["sy"] - pill_h / 2.0),
+            (nd["sx"] - r_pad - pill_w, nd["sy"] - pill_h / 2.0),
+            (nd["sx"] - pill_w / 2.0, nd["sy"] - r_pad - pill_h),
+            (nd["sx"] - pill_w / 2.0, nd["sy"] + r_pad),
+            (nd["sx"] + r_pad + 4.0, nd["sy"] - r_pad - pill_h * 0.7),
+            (nd["sx"] - r_pad - 4.0 - pill_w, nd["sy"] + r_pad * 0.7),
+        ]
+        chosen = None
+        for lx, ly in candidates:
+            cand = (lx, ly, lx + pill_w, ly + pill_h)
+            if not _overlaps(cand):
+                chosen = cand
+                break
+        if chosen is not None:
+            placed_boxes.append(chosen)
+            lx, ly, _, _ = chosen
+            label_svg.append(
+                f'<rect x="{lx:.1f}" y="{ly:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="6" '
+                f'fill="var(--bg-surface, #FFFFFF)" fill-opacity="0.92" '
+                f'stroke="var(--border-color, #E7E5E4)" stroke-width="1" />'
+            )
+            label_svg.append(
+                f'<circle cx="{lx + 8.5:.1f}" cy="{ly + pill_h / 2.0:.1f}" r="3.0" fill="{nd["color"]}" />'
+            )
+            label_svg.append(
+                f'<text x="{lx + 15.5:.1f}" y="{ly + 14.0:.1f}" '
+                f'fill="var(--text-primary, #1C1917)" font-size="10.5" font-weight="500" '
+                f'font-family="IBM Plex Mono, monospace">{lbl_esc}</text>'
+            )
+
+    return "\n".join(defs + floor_svg + edge_svg + edge_badge_svg + glyph_svg + label_svg)
 
 
 def _build_dashboard_css() -> str:
@@ -1003,13 +1468,30 @@ pre {
 
 .viewport-stage {
   position: relative;
-  height: 380px;
+  height: 440px;
   background-color: var(--bg-surface);
   overflow: hidden;
 }
 
+.viewport-stage-matrix,
+.viewport-stage-tree {
+  height: 380px;
+}
+
+.viewport-webgl-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  display: block;
+  pointer-events: none;
+}
+
 #homology-3d-viewport,
-#relationship-node-map-svg {
+#relationship-node-map-svg,
+#pim-heatmap-svg,
+#phylotree-svg {
   position: relative;
   z-index: 1;
   width: 100%;
@@ -1017,26 +1499,121 @@ pre {
   display: block;
   cursor: grab;
   background: transparent;
+  user-select: none;
+  touch-action: none;
 }
 
 #homology-3d-viewport:active,
-#relationship-node-map-svg:active {
+#relationship-node-map-svg:active,
+#pim-heatmap-svg:active,
+#phylotree-svg:active {
   cursor: grabbing;
 }
 
 .viewport-hud {
   position: absolute;
-  z-index: 2;
+  z-index: 3;
   bottom: 10px;
-  left: 14px;
-  right: 14px;
+  left: 12px;
+  right: 12px;
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   pointer-events: none;
   font-family: var(--font-mono);
-  font-size: 0.71rem;
+  font-size: 0.70rem;
   color: var(--text-secondary);
+}
+
+.viewport-hud > span:first-child {
+  background-color: var(--bg-surface);
+  opacity: 0.92;
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  padding: 2px 8px;
+}
+
+.hud-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hud-pill {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.70rem;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.hud-pill-btn {
+  pointer-events: auto;
+  cursor: pointer;
+  color: var(--viz-teal);
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.hud-pill-btn:hover {
+  background-color: var(--bg-base);
+  border-color: var(--viz-teal);
+}
+
+/* Compact Segmented Zoom & Mode Controls */
+.zoom-ctrl-group,
+.mode-seg-control {
+  display: inline-flex;
+  align-items: center;
+  height: 31px;
+  background-color: var(--bg-base);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  gap: 2px;
+}
+
+.zoom-icon-btn,
+.mode-seg-btn {
+  height: 25px;
+  min-width: 26px;
+  padding: 0 7px;
+  background-color: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.zoom-fit-btn,
+.mode-seg-btn {
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  font-weight: 500;
+  padding: 0 8px;
+}
+
+.zoom-icon-btn:hover,
+.mode-seg-btn:hover {
+  color: var(--text-primary);
+  background-color: var(--bg-surface);
+}
+
+.mode-seg-btn.active {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-color);
 }
 
 .inspector-side-cell {
@@ -1075,16 +1652,53 @@ pre {
 
 /* 2D Positional Conservation Coordinate Plot */
 .chart-stage {
-  padding: 12px 16px 8px 16px;
+  position: relative;
+  padding: 10px 14px 12px 14px;
   background-color: var(--bg-surface);
 }
 
 #conservation-chart-svg {
   width: 100%;
-  height: 196px;
+  height: 256px;
   display: block;
   background: transparent;
   cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+}
+
+.chart-stage.is-panning #conservation-chart-svg {
+  cursor: grabbing;
+}
+
+.chart-footer-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 14px 10px 14px;
+  border-top: 1px solid var(--border-color);
+  background-color: var(--bg-base);
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  color: var(--text-secondary);
+}
+
+.viz-floating-tooltip {
+  position: absolute;
+  z-index: 10;
+  pointer-events: none;
+  padding: 8px 11px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
 }
 
 /* Multi-Track Sequence Alignment Viewer */
@@ -1129,7 +1743,7 @@ pre {
 }
 
 .msa-seq-label-row {
-  height: var(--cell-size);
+  height: max(16px, var(--cell-size));
   padding: 0 14px;
   display: flex;
   justify-content: space-between;
@@ -1179,6 +1793,8 @@ pre {
   align-items: center;
   justify-content: center;
   user-select: none;
+  overflow: visible;
+  white-space: nowrap;
 }
 
 .msa-conservation-track {
@@ -1201,8 +1817,8 @@ pre {
 }
 
 .msa-cons-bar {
-  width: calc(var(--cell-size) - 3px);
-  border-radius: 1px 1px 0 0;
+  width: max(2px, calc(var(--cell-size) - 3px));
+  border-radius: 1.5px 1.5px 0 0;
 }
 
 .msa-sequence-tracks {
@@ -1212,7 +1828,7 @@ pre {
 
 .msa-seq-row {
   display: flex;
-  height: var(--cell-size);
+  height: max(16px, var(--cell-size));
   border-bottom: 1px solid var(--border-color);
 }
 
@@ -1223,7 +1839,7 @@ pre {
 .msa-cell {
   width: var(--cell-size);
   min-width: var(--cell-size);
-  height: var(--cell-size);
+  height: max(16px, var(--cell-size));
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1233,6 +1849,10 @@ pre {
   font-weight: 500;
   cursor: pointer;
   user-select: none;
+}
+
+.msa-lod-overview .msa-cell {
+  font-size: 0 !important;
 }
 
 .msa-cell.highlighted-col {
@@ -1249,6 +1869,10 @@ pre {
   height: 28px;
   background-color: var(--bg-base);
   border-top: 1px solid var(--border-color);
+}
+
+.msa-consensus-track .msa-cell {
+  height: 28px;
 }
 
 /* Flat Bottom Sub-Strips (Replacing Nested Drawers) */
@@ -1322,48 +1946,6 @@ pre {
 .pim-scale-seg {
   flex: 1;
   height: 100%;
-}
-
-.pim-heatmap-container {
-  overflow-x: auto;
-  padding: 14px 20px;
-}
-
-.pim-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 0.77rem;
-}
-
-.pim-table th,
-.pim-table td {
-  border: 1px solid var(--border-color);
-  padding: 8px 10px;
-  text-align: center;
-}
-
-.pim-table th {
-  background-color: var(--bg-base);
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.pim-cell {
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.pim-cell:hover {
-  outline: 1.5px solid var(--text-primary);
-  outline-offset: -1.5px;
-}
-
-.phylotree-container {
-  overflow-x: auto;
-  padding: 12px 16px;
-  background-color: var(--bg-surface);
 }
 
 .newick-raw-details {
@@ -1459,6 +2041,90 @@ pre {
   color: var(--text-secondary);
   font-size: 0.76rem;
   line-height: 1.5;
+}
+
+/* Sophisticated Topology Glyphs, Animated Homology Bonds & Tooltips */
+@keyframes edgeDashFlow {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes reticleRotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.edge-flow-active {
+  animation: edgeDashFlow 1.25s linear infinite;
+}
+
+.node-reticle-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: reticleRotate 14s linear infinite;
+}
+
+.rel-map-node,
+.node-3d-glyph,
+.edge-2d-hit,
+.edge-3d-hit,
+.pim-tile-group {
+  cursor: pointer;
+}
+
+.rel-map-node:active {
+  cursor: grabbing;
+}
+
+.legend-glyph-svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.viz-floating-tooltip .tt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-color);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.viz-floating-tooltip .tt-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  color: var(--text-secondary);
+  font-size: 0.70rem;
+}
+
+.viz-floating-tooltip .tt-row strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.viz-floating-tooltip .tt-bar {
+  display: flex;
+  height: 5px;
+  width: 100%;
+  border-radius: 3px;
+  overflow: hidden;
+  margin-top: 5px;
+  background-color: var(--border-color);
 }
 """.strip()
 
@@ -2994,6 +3660,7 @@ def compile_dashboard(
         sequences=metrics_data["sequences"],
         identity_matrices=metrics_data["identity_matrices"],
         node_states=node_states,
+        input_profiles=input_profiles,
     )
     validation_records = compute_validation_telemetry(
         summary=metrics_data["summary"],
@@ -3197,7 +3864,7 @@ def compile_dashboard(
         <div class="pane-header">
           <div class="pane-heading-group">
             <h2 class="pane-title">Structural Data Diagram</h2>
-            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with deterministic software perspective projection</p>
+            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with Blinn-Phong WebGL shading, focal zoom, and adaptive LOD labels</p>
           </div>
           <div class="toolbar-controls">
             <label class="control-label" for="view-3d-mode-select">Projection
@@ -3209,18 +3876,31 @@ def compile_dashboard(
             <label class="control-label" for="edge-threshold-slider">Min Identity <span id="edge-threshold-val" class="mono-inline">15%</span>
               <input id="edge-threshold-slider" type="range" min="10" max="60" step="5" value="15" class="control-slider" />
             </label>
+            <div class="mode-seg-control" role="group" aria-label="3D Drag Mode">
+              <button id="drag-3d-orbit-btn" type="button" class="mode-seg-btn active" aria-pressed="true">Orbit</button>
+              <button id="drag-3d-pan-btn" type="button" class="mode-seg-btn" aria-pressed="false">Pan</button>
+            </div>
+            <div class="zoom-ctrl-group" role="group" aria-label="3D Zoom Controls">
+              <button id="zoom-3d-out-btn" type="button" class="zoom-icon-btn" title="Zoom Out 3D" aria-label="Zoom Out 3D">-</button>
+              <button id="zoom-3d-in-btn" type="button" class="zoom-icon-btn" title="Zoom In 3D" aria-label="Zoom In 3D">+</button>
+              <button id="reset-3d-view-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Reset & Fit 3D View" aria-label="Reset 3D View">Fit</button>
+            </div>
             <button id="toggle-autorotate-btn" type="button" class="action-btn action-btn-secondary">Auto-Orbit</button>
-            <button id="reset-3d-view-btn" type="button" class="action-btn action-btn-secondary">Reset</button>
           </div>
         </div>
         <div class="structural-split-grid">
-          <div class="viewport-stage">
-            <svg id="homology-3d-viewport" viewBox="0 0 640 380" preserveAspectRatio="xMidYMid meet">
+          <div id="homology-3d-stage" class="viewport-stage">
+            <canvas id="homology-3d-canvas" class="viewport-webgl-canvas" aria-hidden="true"></canvas>
+            <svg id="homology-3d-viewport" viewBox="0 0 640 440" preserveAspectRatio="xMidYMid meet">
 {initial_3d_svg}
             </svg>
+            <div id="homology-3d-tooltip" class="viz-floating-tooltip hidden"></div>
             <div class="viewport-hud">
-              <span>Drag: Orbit | Scroll: Zoom | Click: Select</span>
-              <span id="renderer-3d-mode-label">SVG Software Projection</span>
+              <span>Drag: Orbit | Shift/Right-Drag: Pan | Scroll: Focal Zoom</span>
+              <span class="hud-pill-group">
+                <span id="zoom-3d-hud" class="hud-pill">100% · Standard</span>
+                <button id="renderer-3d-mode-label" type="button" class="hud-pill hud-pill-btn" title="Toggle WebGL 3D / Shaded SVG 3D Projection">WebGL 3D</button>
+              </span>
             </div>
           </div>
           <aside class="inspector-side-cell" aria-label="Sequence Node Telemetry">
@@ -3232,12 +3912,27 @@ def compile_dashboard(
             </div>
             <div class="side-cell-block">
               <div class="side-block-heading">Semantic Node States</div>
-              <div style="display:flex;flex-direction:column;gap:5px;font-size:0.75rem;color:var(--text-secondary);">
-                <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Validated Reference Anchor</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Primary Homolog (40%+)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Paralog Group (25-40%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Intermediate (18-25%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Distant Outlier (under 18%)</span>
+              <div style="display:flex;flex-direction:column;gap:6px;font-size:0.75rem;color:var(--text-secondary);">
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><ellipse cx="8" cy="8" rx="7" ry="2.8" fill="none" stroke="#059669" stroke-width="1.2" transform="rotate(-18 8 8)"/><polygon points="8,1.5 13.5,8 8,14.5 2.5,8" fill="#059669"/></svg>
+                  Validated Reference Anchor
+                </span>
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8" fill="#0D9488"/><path d="M2.8,9 Q8,5.2 13.2,7.2" fill="none" stroke="#FFFFFF" stroke-width="1.4" stroke-opacity="0.8"/></svg>
+                  Primary Homolog (40%+)
+                </span>
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><polygon points="8,1.2 13.8,5.2 13.8,10.8 8,14.8 2.2,10.8 2.2,5.2" fill="#4F46E5"/><line x1="8" y1="1.2" x2="8" y2="14.8" stroke="#FFFFFF" stroke-width="0.9" stroke-opacity="0.5"/></svg>
+                  Paralog Group (25-40%)
+                </span>
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><polygon points="8,1.5 14.2,6.2 11.8,13.8 4.2,13.8 1.8,6.2" fill="#D97706"/></svg>
+                  Intermediate (18-25%)
+                </span>
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><polygon points="8,1 10,5.2 14.5,4.2 11.5,8 14.5,11.8 10,10.8 8,15 6,10.8 1.5,11.8 4.5,8 1.5,4.2 6,5.2" fill="#E11D48"/></svg>
+                  Distant Outlier (under 18%)
+                </span>
               </div>
             </div>
           </aside>
@@ -3248,17 +3943,25 @@ def compile_dashboard(
         <div class="pane-header">
           <div class="pane-heading-group">
             <h2 class="pane-title">Interactive Relationship Node Map</h2>
-            <p class="pane-subtitle">Deterministic 2D pairwise homology graph with state-derived edge strokes</p>
+            <p class="pane-subtitle">Curved gradient homology topology with biochemical profile rings, ego focus, and focal zoom</p>
           </div>
           <div class="toolbar-controls">
-            <button id="reset-2d-map-btn" type="button" class="action-btn action-btn-secondary">Reset Pan/Zoom</button>
+            <label class="control-label" for="map-2d-threshold-slider">Min ID <span id="map-2d-threshold-val" class="mono-inline">14%</span>
+              <input id="map-2d-threshold-slider" type="range" min="10" max="60" step="2" value="14" class="control-slider" />
+            </label>
+            <div class="zoom-ctrl-group" role="group" aria-label="2D Map Zoom Controls">
+              <button id="zoom-2d-out-btn" type="button" class="zoom-icon-btn" title="Zoom Out Map" aria-label="Zoom Out Map">-</button>
+              <button id="zoom-2d-in-btn" type="button" class="zoom-icon-btn" title="Zoom In Map" aria-label="Zoom In Map">+</button>
+              <button id="reset-2d-map-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Reset & Fit Map" aria-label="Reset Pan/Zoom">Fit</button>
+            </div>
           </div>
         </div>
-        <div class="viewport-stage">
-          <svg id="relationship-node-map-svg" viewBox="0 0 540 380" preserveAspectRatio="xMidYMid meet"></svg>
+        <div id="relationship-map-stage" class="viewport-stage">
+          <svg id="relationship-node-map-svg" viewBox="0 0 540 440" preserveAspectRatio="xMidYMid meet"></svg>
+          <div id="relationship-map-tooltip" class="viz-floating-tooltip hidden"></div>
           <div class="viewport-hud">
-            <span>Drag Background: Pan | Scroll: Zoom | Click Node: Highlight</span>
-            <span>Coverage Identity Topology</span>
+            <span>Scroll: Focal Zoom | Drag Node: Move | Drag Canvas: Pan</span>
+            <span id="zoom-2d-hud" class="hud-pill">100% · Standard</span>
           </div>
         </div>
       </section>
@@ -3268,18 +3971,30 @@ def compile_dashboard(
       <div class="pane-header">
         <div class="pane-heading-group">
           <h2 class="pane-title">Positional Conservation &amp; Entropy Profile</h2>
-          <p class="pane-subtitle">Column-wise conservation index C<sub>j</sub> and normalized Shannon entropy across alignment coordinates (click to jump)</p>
+          <p class="pane-subtitle">Monotone spline C<sub>j</sub> &amp; Shannon entropy H<sub>j</sub> with focal horizontal zoom, gap strip, and active-site callouts</p>
         </div>
-        <div class="series-legend">
-          <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Conservation (C<sub>j</sub>)</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Normalized Entropy (H<sub>j</sub>)</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Invariant Column</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Moderate Threshold (0.45)</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Projected Active Site</span>
+        <div class="toolbar-controls">
+          <div class="series-legend">
+            <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Conservation (C<sub>j</sub>)</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Entropy (H<sub>j</sub>)</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Invariant</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>0.45 Guide</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Active Site</span>
+          </div>
+          <div class="zoom-ctrl-group" role="group" aria-label="Conservation Chart Zoom Controls">
+            <button id="chart-zoom-out-btn" type="button" class="zoom-icon-btn" title="Zoom Out Chart" aria-label="Zoom Out Chart">-</button>
+            <button id="chart-zoom-in-btn" type="button" class="zoom-icon-btn" title="Zoom In Chart" aria-label="Zoom In Chart">+</button>
+            <button id="chart-zoom-fit-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Reset Chart Zoom" aria-label="Reset Chart Zoom">Fit</button>
+          </div>
         </div>
       </div>
-      <div class="chart-stage">
+      <div id="conservation-chart-stage" class="chart-stage">
         <svg id="conservation-chart-svg" role="img" aria-label="Positional Conservation and Shannon Entropy Coordinate Plot"></svg>
+        <div id="conservation-chart-tooltip" class="viz-floating-tooltip hidden"></div>
+      </div>
+      <div class="chart-footer-bar">
+        <span>Scroll over plot: Zoom into Column | Drag: Pan Region | Click: Inspect Column</span>
+        <span id="chart-zoom-hud" class="hud-pill">1.0x · Overview</span>
       </div>
     </section>
 
