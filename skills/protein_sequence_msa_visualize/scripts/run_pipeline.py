@@ -149,6 +149,15 @@ def format_executive_summary(
     return "\n".join(lines)
 
 
+def _safe_print(text: str) -> None:
+    """Print UTF-8 text safely even under ASCII or cp1252 stdout encodings."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        sys.stdout.buffer.write((text + "\n").encode("utf-8", errors="replace"))
+        sys.stdout.buffer.flush()
+
+
 def execute_pipeline(
     input_fasta: Path,
     output_dir: Path,
@@ -158,8 +167,8 @@ def execute_pipeline(
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Run the complete end-to-end alignment, analysis, and dashboard pipeline."""
-    # Step 1: Pre-flight license guard
-    license_file = ensure_license_guard()
+    # Step 1: Pre-flight license guard (read-only during --dry-run)
+    license_file = ensure_license_guard(allow_write=not dry_run)
 
     # If user passed a .html file path to -o instead of a directory, use its parent
     if output_dir.suffix.lower() in (".html", ".htm"):
@@ -169,7 +178,6 @@ def execute_pipeline(
         target_dir = output_dir
         dashboard_path = target_dir / "dashboard.html"
 
-    target_dir.mkdir(parents=True, exist_ok=True)
     aligned_fasta_path = target_dir / "aligned.fa"
     pim_path = target_dir / "matrix.pim"
     tree_path = target_dir / "tree.dnd"
@@ -187,6 +195,8 @@ def execute_pipeline(
     if dry_run:
         return align_result
 
+    target_dir.mkdir(parents=True, exist_ok=True)
+
     # Step 4: Quantitative conservation and identity metrics
     metrics = analyze_alignment(
         alignment_path=aligned_fasta_path,
@@ -203,6 +213,7 @@ def execute_pipeline(
         pim_path=pim_path,
         tree_path=tree_path,
         title=dashboard_title,
+        execution_mode="mock" if mock else "live",
     )
 
     # Step 6: Print formatted executive summary to stdout
@@ -212,7 +223,7 @@ def execute_pipeline(
         aligned_fasta_path=aligned_fasta_path,
         metrics_json_path=metrics_json_path,
     )
-    print(summary_text)
+    _safe_print(summary_text)
 
     return {
         "license_file": _format_rel_path(license_file),

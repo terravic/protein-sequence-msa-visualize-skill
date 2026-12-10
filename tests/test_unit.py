@@ -17,7 +17,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import pytest
 
 from scripts.analyze_msa import (
@@ -29,11 +33,13 @@ from scripts.analyze_msa import (
     project_functional_features,
     validate_aligned_records,
 )
+from scripts.generate_dashboard import compile_dashboard
 from scripts.msa_align import (
     MAX_FILE_SIZE_BYTES,
     MSAApiError,
     MSAValidationError,
     PoliteHttpClient,
+    _parse_env_file,
     build_newick_from_pim,
     ensure_license_guard,
     execute_mock_alignment,
@@ -55,6 +61,7 @@ from scripts.visualize_matrix import (
     parse_newick,
     parse_pim_file,
     render_tree_svg,
+    validate_and_align_pim,
 )
 
 
@@ -295,3 +302,335 @@ def test_mock_ebi_submission_and_polling() -> None:
     assert ">s1" in fa
     assert "100.00" in pim
     assert "s1:0.01" in tree
+
+
+def test_fasta_bom_duplicates_gap_only_and_non_iupac_guards(tmp_path: Path) -> None:
+    # UTF-8 BOM FASTA succeeds cleanly across validation and analysis
+    bom_fa = tmp_path / "bom.fasta"
+    bom_fa.write_bytes("\ufeff>seq1\nACDEFG\n>seq2\nACDEFG\n".encode("utf-8"))
+    _, records = validate_input_fasta(bom_fa)
+    assert [r[0] for r in records] == ["seq1", "seq2"]
+    metrics = analyze_alignment(bom_fa)
+    assert metrics["summary"]["num_sequences"] == 2
+
+    # Duplicate sequence IDs rejected by both input and aligned validators
+    dup_fa = tmp_path / "dup.fasta"
+    dup_fa.write_text(">dup\nACDEFG\n>dup\nVCDEFG\n", encoding="utf-8")
+    with pytest.raises(MSAValidationError, match="Duplicate sequence identifier"):
+        validate_input_fasta(dup_fa)
+    with pytest.raises(MSAValidationError, match="Duplicate sequence identifier"):
+        validate_aligned_records([("dup", "dup", "ACDEFG"), ("dup", "dup", "VCDEFG")])
+
+    # Non-IUPAC characters rejected by both input and aligned validators
+    bad_chars_fa = tmp_path / "badchars.fasta"
+    bad_chars_fa.write_text(">s1\nACD123<script>\n>s2\nACDEFG\n", encoding="utf-8")
+    with pytest.raises(MSAValidationError, match="non-IUPAC"):
+        validate_input_fasta(bad_chars_fa)
+    with pytest.raises(MSAValidationError, match="non-IUPAC"):
+        validate_aligned_records([("s1", "s1", "ACD12!"), ("s2", "s2", "ACDEFG")])
+
+    # Gap-only aligned sequence rejected (matches metrics_schema.json minimum 1)
+    with pytest.raises(MSAValidationError, match="only gap characters"):
+        validate_aligned_records([("s1", "s1", "------"), ("s2", "s2", "ACDEFG")])
+
+
+def test_non_standard_iupac_column_invariance_consistency() -> None:
+    records = [
+        ("s1", "s1", "XUAA"),
+        ("s2", "s2", "XUAA"),
+    ]
+    cols, _, invariant_count = compute_column_metrics(records)
+    assert cols[0]["conservation_score"] == 0.0
+    assert cols[0]["is_invariant"] is False
+    assert cols[1]["conservation_score"] == 0.0
+    assert cols[1]["is_invariant"] is False
+    assert cols[2]["is_invariant"] is True
+    assert invariant_count == 2
+
+
+def test_features_bool_null_nondict_and_long_json_edge_cases() -> None:
+    # Long non-'{' JSON array does not crash Path.is_file() with ENAMETOOLONG
+    long_array_json = "[" + ",".join(["1"] * 250) + "]"
+    with pytest.raises(MSAValidationError, match="root must be an object"):
+        load_features_spec(long_array_json)
+
+    records = [("s1", "s1", "ACDEF"), ("s2", "s2", "ACDEF")]
+    cols, _, _ = compute_column_metrics(records)
+
+    # reference_id: null resolves to first sequence instead of string "None"
+    # position: true (bool) is rejected as invalid, not mapped to residue 1
+    spec = {
+        "reference_id": None,
+        "features": [
+            {"name": "Bool Pos", "position": True},
+            {"name": "Valid Pos", "position": 2},
+        ],
+    }
+    projected = project_functional_features(records, cols, spec)
+    assert projected["resolved_reference_id"] == "s1"
+    assert projected["mapped_features"][0]["status"] == "unmapped"
+    assert projected["mapped_features"][0]["alignment_column_index"] is None
+    assert projected["mapped_features"][1]["status"] == "mapped"
+    assert projected["mapped_features"][1]["alignment_column_position"] == 2
+
+    # Non-dict feature entries fail closed instead of being silently dropped
+    with pytest.raises(MSAValidationError, match="must be a JSON object"):
+        project_functional_features(records, cols, {"reference_id": "s1", "features": ["bad"]})
+
+
+def test_pim_parser_validation_and_reordering(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        parse_pim_file(tmp_path / "missing.pim")
+
+    # Non-numeric token in Clustal PIM fails closed
+    jagged_pim = tmp_path / "bad.pim"
+    jagged_pim.write_text("1: s1 100.00 NOT_A_NUM\n2: s2 50.00 100.00\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-numeric PIM entry"):
+        parse_pim_file(jagged_pim)
+
+    # Reordered PIM aligns cleanly to target sequence order
+    reordered_pim = tmp_path / "reordered.json"
+    reordered_pim.write_text(
+        json.dumps(
+            {
+                "sequence_ids": ["s2", "s1"],
+                "matrix": [[100.0, 25.0], [25.0, 100.0]],
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed = parse_pim_file(reordered_pim)
+    assert parsed is not None
+    aligned = validate_and_align_pim(parsed, ["s1", "s2"])
+    assert aligned == [[100.0, 25.0], [25.0, 100.0]]
+
+    # Mismatched dimensions / IDs fail closed
+    with pytest.raises(ValueError, match="do not match"):
+        validate_and_align_pim(parsed, ["s1", "s2", "s3"])
+
+
+def test_newick_quoting_roundtrip_validation_and_deep_caterpillar() -> None:
+    special_ids = ["pdb:1A2B", "seq(1),a'b", "plain_id"]
+    mat = [
+        [100.0, 60.0, 20.0],
+        [60.0, 100.0, 20.0],
+        [20.0, 20.0, 100.0],
+    ]
+    nwk = build_newick_from_pim(special_ids, mat)
+    parsed = parse_newick(nwk)
+    layout = compute_tree_layout(parsed)
+    assert set(layout["leaves"]) == set(special_ids)
+    assert "pdb:1A2B" in layout["leaves"]
+    assert "seq(1),a'b" in layout["leaves"]
+
+    # Unbalanced parens and unterminated quotes fail closed
+    with pytest.raises(ValueError, match="Unmatched"):
+        parse_newick("((A:0.1,B:0.2):0.1;")
+    with pytest.raises(ValueError, match="Unmatched"):
+        parse_newick("(A:0.1,B:0.2));")
+    with pytest.raises(ValueError, match="Unterminated"):
+        parse_newick("('unterminated:0.1,B:0.2);")
+
+    # 1,500-leaf caterpillar tree (exceeds default recursion limit 1,000) succeeds iteratively
+    n_leaves = 1500
+    caterpillar = "L0:0.01"
+    for idx in range(1, n_leaves):
+        caterpillar = f"({caterpillar},L{idx}:0.01):0.01"
+    caterpillar += ";"
+    tree = parse_newick(caterpillar)
+    cat_layout = compute_tree_layout(tree)
+    assert cat_layout["num_leaves"] == n_leaves
+    svg = render_tree_svg(caterpillar)
+    assert 'data-seq-id="L0"' in svg
+    assert f'data-seq-id="L{n_leaves - 1}"' in svg
+
+
+def test_ebi_validation_nan_unknown_status_and_html200_rejected() -> None:
+    with pytest.raises(ValueError, match="finite positive"):
+        PoliteHttpClient(qps=float("nan"))
+    with pytest.raises(ValueError, match="finite positive"):
+        PoliteHttpClient(timeout=float("inf"))
+    with pytest.raises(ValueError, match="finite positive"):
+        PoliteHttpClient(qps=True)  # type: ignore[arg-type]
+
+    class FakeResp:
+        def __init__(self, status_code: int, text: str) -> None:
+            self.status_code = status_code
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise MSAApiError(f"HTTP {self.status_code}")
+
+    # NaN poll_interval / timeout_seconds rejected
+    with pytest.raises(ValueError, match="finite positive"):
+        submit_and_poll_ebi(">s1\nACD\n>s2\nACD\n", "a@b.org", poll_interval=float("nan"))
+
+    # Invalid job_id (HTML error page with HTTP 200) rejected
+    class BadJobClient:
+        def post(self, url: str, data: dict) -> FakeResp:
+            return FakeResp(200, "<html>503 Maintenance</html>")
+
+    with pytest.raises(MSAApiError, match="invalid job_id"):
+        submit_and_poll_ebi(">s1\nACD\n>s2\nACD\n", "a@b.org", http_client=BadJobClient(), poll_interval=0.01)
+
+    # Unknown status fails closed immediately without polling until timeout
+    class UnknownStatusClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def post(self, url: str, data: dict) -> FakeResp:
+            return FakeResp(200, "clustalo-R2026-1")
+
+        def get(self, url: str) -> FakeResp:
+            self.calls += 1
+            return FakeResp(200, "<html>503</html>")
+
+    unk_client = UnknownStatusClient()
+    with pytest.raises(MSAApiError, match="unexpected status"):
+        submit_and_poll_ebi(">s1\nACD\n>s2\nACD\n", "a@b.org", http_client=unk_client, poll_interval=0.01)
+    assert unk_client.calls == 1
+
+    # HTTP 200 HTML alignment body rejected even when pim & phylotree are non-empty
+    class HtmlAlignmentClient:
+        def post(self, url: str, data: dict) -> FakeResp:
+            return FakeResp(200, "clustalo-R2026-2")
+
+        def get(self, url: str) -> FakeResp:
+            if "/status/" in url:
+                return FakeResp(200, "FINISHED")
+            if url.endswith("/fa"):
+                return FakeResp(200, "<html><body>Service Unavailable</body></html>")
+            if url.endswith("/pim"):
+                return FakeResp(200, "1: s1 100.00 50.00\n2: s2 50.00 100.00\n")
+            if url.endswith("/phylotree"):
+                return FakeResp(200, "(s1:0.1,s2:0.1);")
+            return FakeResp(404, "Not found")
+
+    with pytest.raises(MSAApiError, match="malformed aligned FASTA"):
+        submit_and_poll_ebi(">s1\nACD\n>s2\nACD\n", "a@b.org", http_client=HtmlAlignmentClient(), poll_interval=0.01)
+
+
+def test_license_guard_dry_run_and_readonly_workspace(tmp_path: Path) -> None:
+    dry_root = tmp_path / "dry_root"
+    dry_root.mkdir()
+    ensure_license_guard(workspace_root=dry_root, allow_write=False)
+    assert not (dry_root / ".licenses").exists()
+
+    ro_root = tmp_path / "ro_root"
+    ro_root.mkdir()
+    os.chmod(ro_root, 0o555)
+    try:
+        lic_path = ensure_license_guard(workspace_root=ro_root, allow_write=True)
+        assert lic_path.name == "protein_sequence_msa_visualize_LICENSE.txt"
+    finally:
+        os.chmod(ro_root, 0o755)
+
+
+def test_parse_env_file_bom_inline_comments_and_quotes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(
+        (
+            "\ufeffUSER_EMAIL=bom@example.org  # contact email\n"
+            "QUOTED_HASH=\"user#1@example.org\" # comment after quote\n"
+            "SINGLE_Q='single@example.org'\n"
+            "UNBALANCED=\"keep_me\n"
+        ).encode("utf-8")
+    )
+    for k in ("USER_EMAIL", "QUOTED_HASH", "SINGLE_Q", "UNBALANCED"):
+        monkeypatch.delenv(k, raising=False)
+
+    _parse_env_file(env_file)
+    assert os.environ["USER_EMAIL"] == "bom@example.org"
+    assert os.environ["QUOTED_HASH"] == "user#1@example.org"
+    assert os.environ["SINGLE_Q"] == "single@example.org"
+    assert os.environ["UNBALANCED"] == '"keep_me'
+
+
+def test_dashboard_xss_escaping_falsy_zero_and_csv_quoting(tmp_path: Path) -> None:
+    xss_id = "s1'tabindex='0'autofocus='1'onfocus='alert(1)"
+    script_id = "s2</script><!--"
+    aln_path = tmp_path / "adv.fa"
+    # Column 0 is all 'X' (conservation_score == 0.0); sequences have 0.0% coverage identity on cols 1..2
+    aln_path.write_text(
+        f">{xss_id}\n-AC\n>{script_id}\nXWD\n",
+        encoding="utf-8",
+    )
+    metrics_path = tmp_path / "metrics.json"
+    analyze_alignment(
+        alignment_path=aln_path,
+        features_arg=json.dumps(
+            {
+                "reference_id": script_id,
+                "features": [{"name": "Zero Cons Site", "position": 1}],
+            }
+        ),
+        output_json_path=metrics_path,
+    )
+    out_html = tmp_path / "dashboard.html"
+    compile_dashboard(
+        alignment_path=aln_path,
+        metrics_path=metrics_path,
+        output_html_path=out_html,
+        title="XSS & Zero-Score Test",
+        execution_mode="mock",
+    )
+    html_text = out_html.read_text(encoding="utf-8")
+
+    # Embedded JSON must escape <, >, & so </script> and <!-- cannot break out
+    data_match = re.search(
+        r'<script id="msa-data" type="application/json">(.*?)</script>',
+        html_text,
+        flags=re.DOTALL,
+    )
+    assert data_match is not None
+    raw_json_block = data_match.group(1)
+    assert "</script>" not in raw_json_block
+    assert "<!--" not in raw_json_block
+    payload = json.loads(raw_json_block)
+    assert payload["execution_mode"] == "mock"
+    assert payload["features"]["mapped_features"][0]["column_conservation"] == 0.0
+    assert payload["identity_matrices"]["coverage"][0][1] == 0.0
+
+    # Verify JS syntax and runtime helpers via Node.js if available
+    script_match = re.findall(r"<script>(.*?)</script>", html_text, flags=re.DOTALL)
+    assert script_match
+    js_code = script_match[-1]
+    assert "feat.column_conservation || 1.0" not in js_code
+    assert "(mat[i] && mat[i][j]) ? mat[i][j] : 18.0" not in js_code
+    assert "replace(/'/g, \"&#39;\")" in js_code
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        chk = subprocess.run(
+            [node_bin, "--check", "--input-type=commonjs"],
+            input=js_code,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        assert chk.returncode == 0, chk.stderr
+
+        # Extract the actual emitted escapeHtml and csvCell functions from js_code and test them
+        esc_fn = re.search(r"function escapeHtml\(val\)\s*\{.*?\n  \}", js_code, flags=re.DOTALL)
+        csv_fn = re.search(r"function csvCell\(val\)\s*\{.*?\n  \}", js_code, flags=re.DOTALL)
+        assert esc_fn is not None and csv_fn is not None
+        probe_js = (
+            esc_fn.group(0) + "\n"
+            + csv_fn.group(0) + "\n"
+            + "const esc = escapeHtml(\"s1'tabindex='0'autofocus='1'\");\n"
+            + "if (esc.includes(\"'\") || !esc.includes('&#39;')) process.exit(2);\n"
+            + "if (csvCell('a,b\"c') !== '\"a,b\"\"c\"') process.exit(3);\n"
+            + "if (/^\\/(?!\\/)/.test('https://evil.example/sse')) process.exit(4);\n"
+            + "if (/^\\/(?!\\/)/.test('//evil.example/sse')) process.exit(5);\n"
+            + "if (!/^\\/(?!\\/)/.test('/events')) process.exit(6);\n"
+        )
+        run_probe = subprocess.run(
+            [node_bin, "-e", probe_js],
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        assert run_probe.returncode == 0, run_probe.stderr

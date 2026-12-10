@@ -33,10 +33,18 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from scripts.msa_align import MSAValidationError, parse_fasta_records
+    from scripts.msa_align import (
+        MSAValidationError,
+        VALID_PROTEIN_ALPHABET,
+        parse_fasta_records,
+    )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from msa_align import MSAValidationError, parse_fasta_records  # type: ignore
+    from msa_align import (  # type: ignore
+        MSAValidationError,
+        VALID_PROTEIN_ALPHABET,
+        parse_fasta_records,
+    )
 
 logging.basicConfig(
     level=logging.INFO,
@@ -60,23 +68,42 @@ BIOCHEMICAL_GROUPS: Dict[str, frozenset[str]] = {
 def validate_aligned_records(
     records: List[Tuple[str, str, str]]
 ) -> Tuple[int, int, List[Tuple[str, str, str]]]:
-    """Verify at least 2 sequences and uniform aligned length L across all records."""
+    """Verify >= 2 unique non-empty sequences with uniform aligned length L."""
     if len(records) < 2:
         raise MSAValidationError(
             f"Aligned FASTA must contain at least 2 sequences; found {len(records)}."
         )
     normalized: List[Tuple[str, str, str]] = []
+    seen_ids: set[str] = set()
     expected_len = len(records[0][2])
     if expected_len == 0:
         raise MSAValidationError("Aligned sequences cannot have length 0.")
 
     for seq_id, desc, seq in records:
+        if seq_id in seen_ids:
+            raise MSAValidationError(
+                f"Duplicate sequence identifier '{seq_id}' found in aligned FASTA."
+            )
+        seen_ids.add(seq_id)
         if len(seq) != expected_len:
             raise MSAValidationError(
                 f"Alignment length mismatch: sequence '{seq_id}' has length {len(seq)}, "
                 f"expected {expected_len} (matching '{records[0][0]}')."
             )
-        normalized.append((seq_id, desc, seq.upper()))
+        upper_seq = seq.upper()
+        invalid_chars = sorted(
+            {ch for ch in upper_seq if ch not in VALID_PROTEIN_ALPHABET}
+        )
+        if invalid_chars:
+            sample_bad = "".join(invalid_chars[:10])
+            raise MSAValidationError(
+                f"Aligned sequence '{seq_id}' contains invalid non-IUPAC character(s): {sample_bad!r}."
+            )
+        if all(ch in GAP_CHARS for ch in upper_seq):
+            raise MSAValidationError(
+                f"Aligned sequence '{seq_id}' contains only gap characters (unaligned length 0)."
+            )
+        normalized.append((seq_id, desc, upper_seq))
 
     return len(normalized), expected_len, normalized
 
@@ -142,7 +169,7 @@ def compute_column_metrics(
             )[0]
             modal_freq = round(modal_count / num_seqs, 4)
             nongap_modal_freq = round(modal_count / num_nongap, 4)
-            is_invariant = (gap_count == 0) and (modal_count == num_seqs)
+            is_invariant = (gap_count == 0) and (num_std == num_seqs) and (modal_count == num_seqs)
             if is_invariant:
                 invariant_count += 1
 
@@ -308,11 +335,18 @@ def load_features_spec(features_arg: Optional[str]) -> Optional[Dict[str, Any]]:
     if not stripped:
         return None
 
-    candidate_path = Path(stripped)
-    if not stripped.startswith("{") and candidate_path.is_file():
-        raw_json = candidate_path.read_text(encoding="utf-8")
-    else:
-        raw_json = stripped
+    raw_json = stripped
+    if not stripped.startswith(("{", "[")):
+        try:
+            candidate_path = Path(stripped)
+            if candidate_path.is_file():
+                raw_json = candidate_path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise MSAValidationError(
+                f"Features file '{stripped}' is not valid UTF-8: {exc}"
+            ) from exc
+        except OSError:
+            pass
 
     try:
         parsed = json.loads(raw_json)
@@ -339,10 +373,19 @@ def project_functional_features(
             "mapped_features": [],
         }
 
-    ref_query = str(features_spec.get("reference_id", "")).strip()
+    raw_ref = features_spec.get("reference_id")
+    if raw_ref is not None and not isinstance(raw_ref, str):
+        raise MSAValidationError("'reference_id' key in --features must be a string or null.")
+    ref_query = "" if raw_ref is None else raw_ref.strip()
+
     raw_features = features_spec.get("features", [])
     if not isinstance(raw_features, list):
         raise MSAValidationError("'features' key in --features must be a list.")
+    for idx, feat in enumerate(raw_features):
+        if not isinstance(feat, dict):
+            raise MSAValidationError(
+                f"Feature entry at index {idx} in --features must be a JSON object."
+            )
 
     resolved = _resolve_reference_sequence(ref_query, aligned_records)
     if resolved is None:
@@ -360,7 +403,6 @@ def project_functional_features(
                     "error": f"Reference sequence '{ref_query}' not found in alignment.",
                 }
                 for feat in raw_features
-                if isinstance(feat, dict)
             ],
         }
 
@@ -375,14 +417,19 @@ def project_functional_features(
 
     mapped_list: List[Dict[str, Any]] = []
     for feat in raw_features:
-        if not isinstance(feat, dict):
-            continue
         name = str(feat.get("name", "Functional Site"))
         feat_type = str(feat.get("type", "functional_site"))
         desc = str(feat.get("description", ""))
         pos = feat.get("position")
 
-        if not isinstance(pos, int) or pos < 1 or pos not in unaligned_to_col:
+        if isinstance(pos, bool) or not isinstance(pos, int) or pos < 1 or pos not in unaligned_to_col:
+            if isinstance(pos, bool) or not isinstance(pos, int):
+                err_msg = f"Invalid position {pos!r}: must be a positive integer."
+            else:
+                err_msg = (
+                    f"Position {pos} is out of bounds for reference '{ref_id}' "
+                    f"(unaligned length {unaligned_counter})."
+                )
             mapped_list.append(
                 {
                     "name": name,
@@ -397,10 +444,7 @@ def project_functional_features(
                     "is_invariant": False,
                     "conservation_state": "unmapped",
                     "status": "unmapped",
-                    "error": (
-                        f"Position {pos} is out of bounds for reference '{ref_id}' "
-                        f"(unaligned length {unaligned_counter})."
-                    ),
+                    "error": err_msg,
                     "residues_across_msa": {},
                 }
             )
@@ -412,12 +456,8 @@ def project_functional_features(
         residues_across = {
             sid: seq[col_idx] for sid, _, seq in aligned_records
         }
-        unique_nongap = {
-            aa for aa in residues_across.values() if aa not in GAP_CHARS
-        }
-        has_gaps = any(aa in GAP_CHARS for aa in residues_across.values())
 
-        if not has_gaps and len(unique_nongap) == 1:
+        if col_meta["is_invariant"]:
             cons_state = "invariant"
         elif col_meta["conservation_score"] >= 0.65:
             cons_state = "conserved"
@@ -458,7 +498,12 @@ def analyze_alignment(
     if not alignment_path.is_file():
         raise FileNotFoundError(f"Aligned FASTA file not found: {alignment_path}")
 
-    raw_text = alignment_path.read_text(encoding="utf-8")
+    try:
+        raw_text = alignment_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise MSAValidationError(
+            f"Aligned FASTA file '{alignment_path.name}' is not valid UTF-8: {exc}"
+        ) from exc
     raw_records = parse_fasta_records(raw_text)
     num_seqs, align_len, aligned_records = validate_aligned_records(raw_records)
 

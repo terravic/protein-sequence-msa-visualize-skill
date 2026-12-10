@@ -37,7 +37,11 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from scripts.msa_align import build_newick_from_pim, parse_fasta_records
+    from scripts.msa_align import (
+        MSAValidationError,
+        build_newick_from_pim,
+        parse_fasta_records,
+    )
     from scripts.visualize_alignment import (
         COLOR_PALETTES,
         KYTE_DOOLITTLE_SCORES,
@@ -49,10 +53,15 @@ try:
         parse_newick,
         parse_pim_file,
         render_tree_svg,
+        validate_and_align_pim,
     )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from msa_align import build_newick_from_pim, parse_fasta_records  # type: ignore
+    from msa_align import (  # type: ignore
+        MSAValidationError,
+        build_newick_from_pim,
+        parse_fasta_records,
+    )
     from visualize_alignment import (  # type: ignore
         COLOR_PALETTES,
         KYTE_DOOLITTLE_SCORES,
@@ -64,6 +73,7 @@ except ImportError:
         parse_newick,
         parse_pim_file,
         render_tree_svg,
+        validate_and_align_pim,
     )
 
 logging.basicConfig(
@@ -286,6 +296,7 @@ def compute_validation_telemetry(
     features: Dict[str, Any],
     alignment_path: Path,
     system_theme: str,
+    execution_mode: str = "live",
 ) -> List[Dict[str, str]]:
     """Build empirical workspace validation and provenance telemetry records."""
     num_seqs = int(summary.get("num_sequences", len(sequences)))
@@ -302,6 +313,16 @@ def compute_validation_telemetry(
         feat_state, feat_val = "nominal", "0 CONFIGURED"
 
     inv_state = "validated" if inv_cols > 0 else "warning"
+
+    if execution_mode == "mock":
+        prov_detail = f"Artifact {alignment_path.name} | Offline Deterministic Mock (no network call)"
+        prov_status = "MOCK"
+    elif execution_mode == "external":
+        prov_detail = f"Artifact {alignment_path.name} | Pre-computed Alignment Artifact"
+        prov_status = "EXTERNAL"
+    else:
+        prov_detail = f"Artifact {alignment_path.name} | EMBL-EBI Clustal Omega (1.0 QPS polite-http)"
+        prov_status = "NOMINAL"
 
     return [
         {
@@ -324,8 +345,8 @@ def compute_validation_telemetry(
         },
         {
             "check": "SOURCE_PROVENANCE",
-            "detail": f"Artifact {alignment_path.name} | EMBL-EBI Clustal Omega (1.0 QPS polite-http)",
-            "status": "NOMINAL",
+            "detail": prov_detail,
+            "status": prov_status,
             "severity": "nominal",
         },
         {
@@ -343,48 +364,75 @@ def _hex_to_rgba(hex_code: str, alpha: float) -> str:
     return f"rgba({r}, {g}, {b}, {alpha:.2f})"
 
 
+def _interpolate_hex(hex_a: str, hex_b: str, t: float) -> str:
+    ratio = max(0.0, min(1.0, t))
+    ha = hex_a.lstrip("#")
+    hb = hex_b.lstrip("#")
+    ra, ga, ba = int(ha[0:2], 16), int(ha[2:4], 16), int(ha[4:6], 16)
+    rb, gb, bb = int(hb[0:2], 16), int(hb[2:4], 16), int(hb[4:6], 16)
+    r = round(ra + (rb - ra) * ratio)
+    g = round(ga + (gb - ga) * ratio)
+    b = round(ba + (bb - ba) * ratio)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
 def compute_deterministic_3d_nodes(
     sequences: List[Dict[str, Any]],
     identity_matrices: Dict[str, Any],
     node_states: List[Dict[str, Any]],
+    input_profiles: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Compute deterministic 3D spring-embedded homology coordinates."""
+    """Compute anti-crowding deterministic 3D spring-embedded homology coordinates."""
     n = len(sequences)
     if n == 0:
         return []
     state_map = {s["id"]: s for s in node_states}
+    profile_map = {p["id"]: p for p in (input_profiles or [])}
     nodes: List[Dict[str, Any]] = []
+    # Golden-angle spherical Fibonacci seeding prevents collinear/eclipsed initial positions
+    golden_angle = math.pi * (3.0 - math.sqrt(5.0))
     for i, seq in enumerate(sequences):
-        angle = (2.0 * math.pi * i) / max(1, n)
-        radius = 112.0
+        y_unit = 1.0 - (2.0 * (i + 0.5) / max(1, n))
+        ring_r = math.sqrt(max(0.05, 1.0 - y_unit * y_unit))
+        theta = golden_angle * i + 0.35
+        radius = 132.0
         st = state_map.get(str(seq["id"]), {})
+        prof = profile_map.get(str(seq["id"]), {})
         nodes.append(
             {
                 "index": i,
                 "id": str(seq["id"]),
                 "label": str(seq["id"]).split("|")[-1],
                 "length": int(seq.get("unaligned_length", 0)),
-                "x": math.cos(angle) * radius,
-                "y": (1.0 if i % 2 == 0 else -1.0) * 38.0 + (i - (n - 1) / 2.0) * 16.0,
-                "z": math.sin(angle) * radius,
+                "x": math.cos(theta) * ring_r * radius,
+                "y": y_unit * radius * 0.72,
+                "z": math.sin(theta) * ring_r * radius,
                 "vx": 0.0,
                 "vy": 0.0,
                 "vz": 0.0,
                 "color": st.get("color", "#0D9488"),
                 "category": st.get("category", "NOMINAL"),
+                "severity": st.get("severity", "nominal"),
+                "max_pairwise_identity": float(st.get("max_pairwise_identity", 0.0)),
+                "mean_pairwise_identity": float(st.get("mean_pairwise_identity", 0.0)),
+                "gravy_hydropathy": float(prof.get("gravy_hydropathy", 0.0)),
+                "composition_pct": prof.get(
+                    "composition_pct",
+                    {"hydrophobic": 40.0, "polar": 20.0, "basic": 15.0, "acidic": 15.0, "special": 10.0},
+                ),
             }
         )
 
     mat = identity_matrices.get("coverage") or identity_matrices.get("global") or []
-    for _ in range(120):
+    for _ in range(160):
         for i in range(n):
             for j in range(i + 1, n):
                 dx = nodes[j]["x"] - nodes[i]["x"]
                 dy = nodes[j]["y"] - nodes[i]["y"]
                 dz = nodes[j]["z"] - nodes[i]["z"]
-                dist_sq = dx * dx + dy * dy + dz * dz + 10.0
+                dist_sq = dx * dx + dy * dy + dz * dz + 16.0
                 dist = math.sqrt(dist_sq)
-                f_rep = 4200.0 / dist_sq
+                f_rep = 8200.0 / dist_sq
                 rx, ry, rz = (dx / dist) * f_rep, (dy / dist) * f_rep, (dz / dist) * f_rep
                 nodes[i]["vx"] -= rx
                 nodes[i]["vy"] -= ry
@@ -394,9 +442,9 @@ def compute_deterministic_3d_nodes(
                 nodes[j]["vz"] += rz
 
                 ident = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 20.0
-                target_dist = max(56.0, 212.0 - ident * 1.45)
+                target_dist = max(104.0, 248.0 - ident * 1.45)
                 diff = dist - target_dist
-                f_attr = 0.02 * diff
+                f_attr = 0.018 * diff
                 ax, ay, az = (dx / dist) * f_attr, (dy / dist) * f_attr, (dz / dist) * f_attr
                 nodes[i]["vx"] += ax
                 nodes[i]["vy"] += ay
@@ -406,12 +454,68 @@ def compute_deterministic_3d_nodes(
                 nodes[j]["vz"] -= az
 
         for i in range(n):
-            nodes[i]["vx"] = (nodes[i]["vx"] - nodes[i]["x"] * 0.008) * 0.80
-            nodes[i]["vy"] = (nodes[i]["vy"] - nodes[i]["y"] * 0.008) * 0.80
-            nodes[i]["vz"] = (nodes[i]["vz"] - nodes[i]["z"] * 0.008) * 0.80
-            nodes[i]["x"] = round(nodes[i]["x"] + nodes[i]["vx"], 3)
-            nodes[i]["y"] = round(nodes[i]["y"] + nodes[i]["vy"], 3)
-            nodes[i]["z"] = round(nodes[i]["z"] + nodes[i]["vz"], 3)
+            nodes[i]["vx"] = (nodes[i]["vx"] - nodes[i]["x"] * 0.009) * 0.78
+            nodes[i]["vy"] = (nodes[i]["vy"] - nodes[i]["y"] * 0.009) * 0.78
+            nodes[i]["vz"] = (nodes[i]["vz"] - nodes[i]["z"] * 0.009) * 0.78
+            nodes[i]["x"] += nodes[i]["vx"]
+            nodes[i]["y"] += nodes[i]["vy"]
+            nodes[i]["z"] += nodes[i]["vz"]
+
+    # Explicit post-pass anti-crowding minimum 3D separation guard
+    min_sep = 92.0 if n <= 12 else max(62.0, 108.0 - n * 1.8)
+    for _ in range(36):
+        moved = False
+        for i in range(n):
+            for j in range(i + 1, n):
+                dx = nodes[j]["x"] - nodes[i]["x"]
+                dy = nodes[j]["y"] - nodes[i]["y"]
+                dz = nodes[j]["z"] - nodes[i]["z"]
+                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                if dist < min_sep:
+                    moved = True
+                    if dist < 1e-4:
+                        dx, dy, dz, dist = 1.0, 0.35, 0.45, math.sqrt(1.0 + 0.1225 + 0.2025)
+                    push = (min_sep - dist) * 0.52
+                    ux, uy, uz = dx / dist, dy / dist, dz / dist
+                    nodes[i]["x"] -= ux * push
+                    nodes[i]["y"] -= uy * push
+                    nodes[i]["z"] -= uz * push
+                    nodes[j]["x"] += ux * push
+                    nodes[j]["y"] += uy * push
+                    nodes[j]["z"] += uz * push
+        if not moved:
+            break
+
+    # Re-center centroid and normalize bounding radius cleanly
+    cx = sum(nd["x"] for nd in nodes) / n
+    cy = sum(nd["y"] for nd in nodes) / n
+    cz = sum(nd["z"] for nd in nodes) / n
+    for nd in nodes:
+        nd["x"] -= cx
+        nd["y"] -= cy
+        nd["z"] -= cz
+
+    max_r = max((math.sqrt(nd["x"] ** 2 + nd["y"] ** 2 + nd["z"] ** 2) for nd in nodes), default=1.0)
+    target_r = 134.0 if n <= 10 else min(175.0, 118.0 + n * 3.5)
+    if max_r > 1e-3:
+        scale_r = target_r / max_r
+        # Keep minimum separation above threshold even after scaling
+        if n > 1:
+            min_actual = min(
+                math.sqrt(
+                    (nodes[i]["x"] - nodes[j]["x"]) ** 2
+                    + (nodes[i]["y"] - nodes[j]["y"]) ** 2
+                    + (nodes[i]["z"] - nodes[j]["z"]) ** 2
+                )
+                for i in range(n)
+                for j in range(i + 1, n)
+            )
+            if min_actual > 1e-3 and min_actual * scale_r < min_sep * 0.92:
+                scale_r = max(scale_r, (min_sep * 0.95) / min_actual)
+        for nd in nodes:
+            nd["x"] = round(nd["x"] * scale_r, 3)
+            nd["y"] = round(nd["y"] * scale_r, 3)
+            nd["z"] = round(nd["z"] * scale_r, 3)
 
     for nd in nodes:
         nd.pop("vx", None)
@@ -420,76 +524,458 @@ def compute_deterministic_3d_nodes(
     return nodes
 
 
+def _svg_arc_path(cx: float, cy: float, r: float, a0: float, a1: float) -> str:
+    """Return an SVG circular arc path command from angle a0 to a1 (radians)."""
+    x0 = cx + math.cos(a0) * r
+    y0 = cy + math.sin(a0) * r
+    x1 = cx + math.cos(a1) * r
+    y1 = cy + math.sin(a1) * r
+    large = 1 if (a1 - a0) > math.pi else 0
+    return f"M {x0:.1f} {y0:.1f} A {r:.1f} {r:.1f} 0 {large} 1 {x1:.1f} {y1:.1f}"
+
+
+def _render_ssr_3d_node_glyph(
+    nd: Dict[str, Any],
+    grad_id: str,
+) -> List[str]:
+    """Render a role-distinct faceted 3D molecular SVG glyph with biochemical ring."""
+    sx = float(nd["sx"])
+    sy = float(nd["sy"])
+    r = float(nd["sr"])
+    hex_c = str(nd["color"])
+    sev = str(nd.get("severity", "nominal"))
+
+    light_c = _interpolate_hex(hex_c, "#FFFFFF", 0.48)
+    bright_c = _interpolate_hex(hex_c, "#FFFFFF", 0.24)
+    deep_c = _interpolate_hex(hex_c, "#0D0E11", 0.26)
+    shadow_c = _interpolate_hex(hex_c, "#0D0E11", 0.48)
+
+    parts: List[str] = [
+        f'<g class="node-3d-glyph" data-seq-id="{html.escape(str(nd["id"]))}" data-severity="{html.escape(sev)}">'
+    ]
+
+    # Subtle outer 5-class biochemical composition arc ring
+    comp = nd.get("composition_pct") or {}
+    comp_items = [
+        (float(comp.get("hydrophobic", 0.0)), "#0D9488"),
+        (float(comp.get("polar", 0.0)), "#059669"),
+        (float(comp.get("basic", 0.0)), "#4F46E5"),
+        (float(comp.get("acidic", 0.0)), "#E11D48"),
+        (float(comp.get("special", 0.0)), "#D97706"),
+    ]
+    comp_total = sum(v for v, _ in comp_items)
+    if comp_total > 0:
+        ring_r = r + 5.2
+        angle = -math.pi / 2.0
+        gap = 0.06
+        for val, col_hex in comp_items:
+            span = (val / comp_total) * (2.0 * math.pi)
+            if span > gap * 1.4:
+                d_arc = _svg_arc_path(sx, sy, ring_r, angle + gap * 0.5, angle + span - gap * 0.5)
+                parts.append(
+                    f'<path d="{d_arc}" fill="none" stroke="{col_hex}" '
+                    f'stroke-width="2.1" stroke-opacity="0.78" stroke-linecap="round" />'
+                )
+            angle += span
+
+    if sev == "validated":
+        # Back half of tilted equatorial orbital ring
+        rx_o, ry_o = r * 1.56, r * 0.52
+        parts.append(
+            f'<path d="M {sx - rx_o:.1f} {sy:.1f} A {rx_o:.1f} {ry_o:.1f} -18 0 1 {sx + rx_o:.1f} {sy:.1f}" '
+            f'fill="none" stroke="{hex_c}" stroke-width="1.5" stroke-opacity="0.46" '
+            f'transform="rotate(-18 {sx:.1f} {sy:.1f})" />'
+        )
+        # Faceted 6-plane octahedral crystal core
+        top = (sx, sy - r * 1.15)
+        bot = (sx, sy + r * 1.15)
+        lft = (sx - r * 0.98, sy)
+        rgt = (sx + r * 0.98, sy)
+        mid = (sx - r * 0.16, sy - r * 0.10)
+        facets = [
+            ((top, lft, mid), light_c),
+            ((top, mid, rgt), bright_c),
+            ((lft, bot, mid), hex_c),
+            ((mid, bot, rgt), deep_c),
+        ]
+        for pts, fcol in facets:
+            pts_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
+            parts.append(
+                f'<polygon points="{pts_str}" fill="{fcol}" '
+                f'stroke="var(--bg-surface, #FFFFFF)" stroke-width="0.9" stroke-linejoin="round" />'
+            )
+        # Front half of tilted orbital ring + specular crown glint
+        parts.append(
+            f'<path d="M {sx - rx_o:.1f} {sy:.1f} A {rx_o:.1f} {ry_o:.1f} -18 0 0 {sx + rx_o:.1f} {sy:.1f}" '
+            f'fill="none" stroke="{light_c}" stroke-width="1.8" stroke-opacity="0.88" '
+            f'transform="rotate(-18 {sx:.1f} {sy:.1f})" />'
+        )
+        parts.append(
+            f'<circle cx="{mid[0]:.1f}" cy="{mid[1]:.1f}" r="{max(2.0, r * 0.16):.1f}" '
+            f'fill="#FFFFFF" fill-opacity="0.82" />'
+        )
+    elif sev == "comparison":
+        # Faceted hexagonal bipyramid crystal (paralog group)
+        top = (sx, sy - r * 1.12)
+        bot = (sx, sy + r * 1.12)
+        ul = (sx - r * 0.96, sy - r * 0.22)
+        ml = (sx - r * 0.34, sy + r * 0.14)
+        mr = (sx + r * 0.42, sy + r * 0.08)
+        ur = (sx + r * 0.96, sy - r * 0.24)
+        facets = [
+            ((top, ul, ml), light_c),
+            ((top, ml, mr), bright_c),
+            ((top, mr, ur), hex_c),
+            ((ul, bot, ml), hex_c),
+            ((ml, bot, mr), deep_c),
+            ((mr, bot, ur), shadow_c),
+        ]
+        for pts, fcol in facets:
+            pts_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
+            parts.append(
+                f'<polygon points="{pts_str}" fill="{fcol}" '
+                f'stroke="var(--bg-surface, #FFFFFF)" stroke-width="0.8" stroke-linejoin="round" />'
+            )
+    elif sev == "warning":
+        # Beveled rhombic diamond with drift halo
+        outer = [
+            (sx, sy - r * 1.12),
+            (sx + r * 1.06, sy),
+            (sx, sy + r * 1.12),
+            (sx - r * 1.06, sy),
+        ]
+        inner = [
+            (sx, sy - r * 0.56),
+            (sx + r * 0.54, sy),
+            (sx, sy + r * 0.56),
+            (sx - r * 0.54, sy),
+        ]
+        bevels = [
+            ((outer[0], outer[1], inner[1], inner[0]), bright_c),
+            ((outer[1], outer[2], inner[2], inner[1]), deep_c),
+            ((outer[2], outer[3], inner[3], inner[2]), shadow_c),
+            ((outer[3], outer[0], inner[0], inner[3]), light_c),
+        ]
+        for pts, fcol in bevels:
+            pts_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
+            parts.append(
+                f'<polygon points="{pts_str}" fill="{fcol}" '
+                f'stroke="var(--bg-surface, #FFFFFF)" stroke-width="0.7" stroke-linejoin="round" />'
+            )
+        inner_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in inner)
+        parts.append(
+            f'<polygon points="{inner_str}" fill="url(#{grad_id})" '
+            f'stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="0.8" />'
+        )
+    elif sev == "critical":
+        # Spiked hex-star / triangular prism beacon for distant outliers
+        star_pts: List[Tuple[float, float]] = []
+        for k in range(12):
+            ang = -math.pi / 2.0 + (k * math.pi / 6.0)
+            rad = (r * 1.16) if (k % 2 == 0) else (r * 0.62)
+            star_pts.append((sx + math.cos(ang) * rad, sy + math.sin(ang) * rad))
+        star_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in star_pts)
+        parts.append(
+            f'<polygon points="{star_str}" fill="url(#{grad_id})" '
+            f'stroke="var(--bg-surface, #FFFFFF)" stroke-width="1.2" stroke-linejoin="round" />'
+        )
+        tri_pts = [
+            (sx, sy - r * 0.58),
+            (sx + r * 0.50, sy + r * 0.34),
+            (sx - r * 0.50, sy + r * 0.34),
+        ]
+        tri_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in tri_pts)
+        parts.append(
+            f'<polygon points="{tri_str}" fill="{light_c}" fill-opacity="0.72" '
+            f'stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="0.7" />'
+        )
+    else:
+        # Primary Homolog: shaded molecular sphere wrapped by a 3D helical ribbon band
+        parts.append(
+            f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="{r:.1f}" '
+            f'fill="url(#{grad_id})" stroke="var(--bg-surface, #FFFFFF)" stroke-width="1.6" />'
+        )
+        parts.append(
+            f'<path d="M {sx - r * 0.94:.1f} {sy + r * 0.16:.1f} '
+            f'Q {sx:.1f} {sy - r * 0.58:.1f} {sx + r * 0.94:.1f} {sy - r * 0.14:.1f}" '
+            f'fill="none" stroke="{light_c}" stroke-width="{max(2.0, r * 0.22):.1f}" '
+            f'stroke-opacity="0.72" stroke-linecap="round" />'
+        )
+        parts.append(
+            f'<ellipse cx="{sx - r * 0.30:.1f}" cy="{sy - r * 0.32:.1f}" '
+            f'rx="{r * 0.28:.1f}" ry="{r * 0.16:.1f}" fill="#FFFFFF" fill-opacity="0.42" />'
+        )
+
+    parts.append("</g>")
+    return parts
+
+
 def render_initial_3d_network_svg(
     nodes_3d: List[Dict[str, Any]],
     identity_matrices: Dict[str, Any],
     width: int = 640,
-    height: int = 380,
+    height: int = 440,
 ) -> str:
-    """Pre-render the initial uncluttered 3D homology network SVG frame using DESIGN.md palette."""
+    """Pre-render a sophisticated, shaded 3D molecular homology network SVG frame (SSR & fallback)."""
     n = len(nodes_3d)
     if n == 0:
         return ""
 
     mat = identity_matrices.get("coverage") or identity_matrices.get("global") or []
-    rot_x, rot_y = 0.30, -0.46
+    rot_x, rot_y = 0.32, -0.44
     cos_y, sin_y = math.cos(rot_y), math.sin(rot_y)
     cos_x, sin_x = math.cos(rot_x), math.sin(rot_x)
 
-    projected: List[Dict[str, Any]] = []
-    for nd in nodes_3d:
-        x, y, z = float(nd["x"]), float(nd["y"]), float(nd["z"])
+    def _proj(x: float, y: float, z: float) -> Tuple[float, float, float, float]:
         x1 = x * cos_y - z * sin_y
         z1 = z * cos_y + x * sin_y
         y2 = y * cos_x - z1 * sin_x
         z2 = z1 * cos_x + y * sin_x
-        scale = 420.0 / max(80.0, 420.0 + z2)
+        scale = 440.0 / max(90.0, 480.0 + z2)
+        return width / 2.0 + x1 * scale, height / 2.0 + y2 * scale, z2, scale
+
+    floor_y = max((float(nd["y"]) for nd in nodes_3d), default=80.0) + 46.0
+    lengths = [int(nd.get("length", 100)) for nd in nodes_3d]
+    min_len = min(lengths) if lengths else 100
+    max_len = max(lengths) if lengths else 100
+    len_span = max(1, max_len - min_len)
+
+    # Build radial 3D sphere/core shading gradients and bond gradients
+    defs: List[str] = ["<defs>"]
+    unique_colors = sorted({str(nd["color"]) for nd in nodes_3d})
+    sphere_grad_map: Dict[str, str] = {}
+    for c_idx, hex_c in enumerate(unique_colors):
+        gid = f"init3dSphere{c_idx}"
+        sphere_grad_map[hex_c] = gid
+        spec_c = _interpolate_hex(hex_c, "#FFFFFF", 0.58)
+        mid_c = hex_c
+        shade_c = _interpolate_hex(hex_c, "#0D0E11", 0.42)
+        defs.append(
+            f'<radialGradient id="{gid}" cx="32%" cy="28%" r="72%">'
+            f'<stop offset="0%" stop-color="{spec_c}" />'
+            f'<stop offset="46%" stop-color="{mid_c}" />'
+            f'<stop offset="100%" stop-color="{shade_c}" />'
+            f"</radialGradient>"
+        )
+
+    projected: List[Dict[str, Any]] = []
+    for nd in nodes_3d:
+        sx, sy, z2, scale = _proj(float(nd["x"]), float(nd["y"]), float(nd["z"]))
+        fx, fy, _, fscale = _proj(float(nd["x"]), floor_y, float(nd["z"]))
+        len_ratio = (int(nd.get("length", min_len)) - min_len) / len_span
+        base_r = 14.5 + len_ratio * 4.5
         projected.append(
             {
                 **nd,
-                "sx": width / 2.0 + x1 * scale,
-                "sy": height / 2.0 + y2 * scale,
+                "sx": sx,
+                "sy": sy,
+                "fx": fx,
+                "fy": fy,
                 "depth": z2,
-                "sr": max(8, round(12.5 * scale)),
+                "scale": scale,
+                "sr": max(10.5, round(base_r * scale, 1)),
+                "fscale": fscale,
             }
         )
 
-    svg_parts: List[str] = []
+    # Collect above-threshold edges + nearest-neighbor tether for any otherwise-isolated node
+    threshold = 15.0
+    connected_counts = [0] * n
+    edge_specs: List[Tuple[int, int, float, bool]] = []
     for i in range(n):
         for j in range(i + 1, n):
             ident = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 0.0
-            if ident < 15.0:
-                continue
-            alpha = min(0.76, max(0.20, ident / 95.0))
-            edge_hex = projected[j]["color"]
-            stroke_rgba = _hex_to_rgba(edge_hex, alpha)
-            stroke_w = max(1.1, ident / 24.0)
-            svg_parts.append(
-                f'<line x1="{projected[i]["sx"]:.1f}" y1="{projected[i]["sy"]:.1f}" '
-                f'x2="{projected[j]["sx"]:.1f}" y2="{projected[j]["sy"]:.1f}" '
-                f'stroke="{stroke_rgba}" stroke-width="{stroke_w:.2f}" />'
+            if ident >= threshold:
+                edge_specs.append((i, j, ident, False))
+                connected_counts[i] += 1
+                connected_counts[j] += 1
+
+    existing_pairs = {(min(a, b), max(a, b)) for a, b, _, _ in edge_specs}
+    for i in range(n):
+        if connected_counts[i] == 0 and n > 1:
+            best_j, best_id = -1, -1.0
+            for j in range(n):
+                if i == j:
+                    continue
+                val = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 0.0
+                if val > best_id:
+                    best_id, best_j = val, j
+            if best_j >= 0:
+                pair_key = (min(i, best_j), max(i, best_j))
+                if pair_key not in existing_pairs:
+                    edge_specs.append((pair_key[0], pair_key[1], best_id, True))
+                    existing_pairs.add(pair_key)
+
+    edge_svg: List[str] = []
+    edge_badge_svg: List[str] = []
+    for i, j, ident, is_tether in edge_specs:
+        p_i = projected[i]
+        p_j = projected[j]
+        egid = f"init3dEdge_{i}_{j}"
+        defs.append(
+            f'<linearGradient id="{egid}" gradientUnits="userSpaceOnUse" '
+            f'x1="{p_i["sx"]:.1f}" y1="{p_i["sy"]:.1f}" x2="{p_j["sx"]:.1f}" y2="{p_j["sy"]:.1f}">'
+            f'<stop offset="0%" stop-color="{p_i["color"]}" />'
+            f'<stop offset="100%" stop-color="{p_j["color"]}" />'
+            f"</linearGradient>"
+        )
+        mx3 = (float(nodes_3d[i]["x"]) + float(nodes_3d[j]["x"])) * 0.5
+        my3 = (float(nodes_3d[i]["y"]) + float(nodes_3d[j]["y"])) * 0.5
+        mz3 = (float(nodes_3d[i]["z"]) + float(nodes_3d[j]["z"])) * 0.5
+        mlen = max(1.0, math.sqrt(mx3 * mx3 + my3 * my3 + mz3 * mz3))
+        arch = 22.0 + ((i + j) % 3) * 8.0
+        cx, cy, _, _ = _proj(
+            mx3 + (mx3 / mlen) * arch,
+            my3 - 12.0,
+            mz3 + (mz3 / mlen) * arch,
+        )
+        d_curve = f'M {p_i["sx"]:.1f} {p_i["sy"]:.1f} Q {cx:.1f} {cy:.1f} {p_j["sx"]:.1f} {p_j["sy"]:.1f}'
+
+        if is_tether:
+            edge_svg.append(
+                f'<path class="edge-3d-ribbon" d="{d_curve}" fill="none" stroke="url(#{egid})" '
+                f'stroke-opacity="0.32" stroke-width="1.4" stroke-dasharray="2.5 4" stroke-linecap="round" />'
             )
-            mx = (projected[i]["sx"] + projected[j]["sx"]) / 2.0
-            my = (projected[i]["sy"] + projected[j]["sy"]) / 2.0
-            svg_parts.append(
-                f'<text x="{mx + 4.0:.1f}" y="{my - 3.0:.1f}" '
-                f'fill="var(--text-secondary, #787774)" font-size="10" '
+            continue
+
+        alpha = min(0.84, max(0.32, ident / 82.0))
+        core_w = max(1.6, min(4.6, 1.15 + ident / 18.0))
+        halo_w = core_w + (5.2 if ident >= 40.0 else 3.2)
+        dash_attr = ' stroke-dasharray="5 4"' if ident < 25.0 else ""
+
+        # Outer translucent homology halo ribbon
+        edge_svg.append(
+            f'<path class="edge-3d-halo" d="{d_curve}" fill="none" stroke="url(#{egid})" '
+            f'stroke-opacity="{alpha * 0.24:.2f}" stroke-width="{halo_w:.2f}" stroke-linecap="round" />'
+        )
+        # Inner core molecular bond filament
+        edge_svg.append(
+            f'<path class="edge-3d-ribbon" d="{d_curve}" fill="none" stroke="url(#{egid})" '
+            f'stroke-opacity="{alpha:.2f}" stroke-width="{core_w:.2f}" stroke-linecap="round"{dash_attr} />'
+        )
+        # Specular highlight spine on strong bonds (>= 40%)
+        if ident >= 40.0:
+            edge_svg.append(
+                f'<path d="{d_curve}" fill="none" stroke="#FFFFFF" '
+                f'stroke-opacity="0.48" stroke-width="1.05" stroke-linecap="round" />'
+            )
+        # Midpoint identity pill badge on notable bonds (>= 25%)
+        if ident >= 25.0:
+            bx = 0.25 * p_i["sx"] + 0.50 * cx + 0.25 * p_j["sx"]
+            by = 0.25 * p_i["sy"] + 0.50 * cy + 0.25 * p_j["sy"]
+            edge_badge_svg.append(
+                f'<g class="edge-3d-badge">'
+                f'<rect x="{bx - 21.0:.1f}" y="{by - 8.5:.1f}" width="42" height="17" rx="8.5" '
+                f'fill="var(--bg-surface, #FFFFFF)" fill-opacity="0.92" '
+                f'stroke="var(--border-color, #E7E5E4)" stroke-width="0.9" />'
+                f'<text x="{bx:.1f}" y="{by + 3.2:.1f}" text-anchor="middle" '
+                f'fill="var(--text-primary, #1C1917)" font-size="9.5" font-weight="600" '
                 f'font-family="IBM Plex Mono, monospace">{ident:.1f}%</text>'
+                f"</g>"
             )
+
+    defs.append("</defs>")
+
+    # Perspective polar reference floor stage (two concentric rings + subtle compass ticks)
+    floor_svg: List[str] = []
+    for ring_rad, dash, op in ((154.0, "4 4", 0.65), (92.0, "2 5", 0.42)):
+        ring_pts: List[str] = []
+        for k in range(40):
+            ang = (2.0 * math.pi * k) / 40.0
+            rx, ry, _, _ = _proj(math.cos(ang) * ring_rad, floor_y, math.sin(ang) * ring_rad)
+            ring_pts.append(f"{rx:.1f},{ry:.1f}")
+        floor_svg.append(
+            f'<polygon points="{" ".join(ring_pts)}" fill="none" '
+            f'stroke="var(--border-color, #E7E5E4)" stroke-width="1" '
+            f'stroke-dasharray="{dash}" stroke-opacity="{op:.2f}" />'
+        )
+    for ax_a, ax_b in (
+        ((-154.0, floor_y, 0.0), (154.0, floor_y, 0.0)),
+        ((0.0, floor_y, -154.0), (0.0, floor_y, 154.0)),
+    ):
+        p1x, p1y, _, _ = _proj(*ax_a)
+        p2x, p2y, _, _ = _proj(*ax_b)
+        floor_svg.append(
+            f'<line x1="{p1x:.1f}" y1="{p1y:.1f}" x2="{p2x:.1f}" y2="{p2y:.1f}" '
+            f'stroke="var(--border-color, #E7E5E4)" stroke-width="0.8" stroke-opacity="0.40" />'
+        )
+
+    for nd in projected:
+        sh_rx = max(8.0, nd["sr"] * 0.96)
+        sh_ry = max(3.2, sh_rx * 0.36)
+        floor_svg.append(
+            f'<line x1="{nd["sx"]:.1f}" y1="{nd["sy"] + nd["sr"] + 4.0:.1f}" '
+            f'x2="{nd["fx"]:.1f}" y2="{nd["fy"]:.1f}" '
+            f'stroke="var(--border-color, #E7E5E4)" stroke-width="0.9" stroke-dasharray="2 3" stroke-opacity="0.65" />'
+        )
+        floor_svg.append(
+            f'<ellipse cx="{nd["fx"]:.1f}" cy="{nd["fy"]:.1f}" rx="{sh_rx:.1f}" ry="{sh_ry:.1f}" '
+            f'fill="{nd["color"]}" fill-opacity="0.16" />'
+        )
+        floor_svg.append(
+            f'<circle cx="{nd["fx"]:.1f}" cy="{nd["fy"]:.1f}" r="2.1" '
+            f'fill="{nd["color"]}" fill-opacity="0.55" />'
+        )
+
+    # Depth-sorted faceted 3D glyphs + collision-free label pills
+    glyph_svg: List[str] = []
+    placed_boxes: List[Tuple[float, float, float, float]] = []
+    label_svg: List[str] = []
+
+    def _overlaps(box: Tuple[float, float, float, float]) -> bool:
+        x0, y0, x1, y1 = box
+        if x0 < 8 or y0 < 8 or x1 > width - 8 or y1 > height - 38:
+            return True
+        for px0, py0, px1, py1 in placed_boxes:
+            if not (x1 + 6 < px0 or x0 - 6 > px1 or y1 + 4 < py0 or y0 - 4 > py1):
+                return True
+        for other in projected:
+            ox, oy, orad = other["sx"], other["sy"], other["sr"] + 6.0
+            if not (x1 < ox - orad or x0 > ox + orad or y1 < oy - orad or y0 > oy + orad):
+                return True
+        return False
 
     for nd in sorted(projected, key=lambda item: item["depth"], reverse=True):
-        label_esc = html.escape(nd["label"])
-        svg_parts.append(
-            f'<circle cx="{nd["sx"]:.1f}" cy="{nd["sy"]:.1f}" r="{nd["sr"]}" '
-            f'fill="{nd["color"]}" stroke="var(--bg-surface, #FFFFFF)" stroke-width="2" />'
-        )
-        svg_parts.append(
-            f'<text x="{nd["sx"] + nd["sr"] + 6.0:.1f}" y="{nd["sy"] + 4.0:.1f}" '
-            f'fill="var(--text-primary, #1C1917)" font-size="11.5" font-weight="500" '
-            f'font-family="IBM Plex Mono, monospace">{label_esc} ({nd["length"]}aa)</text>'
-        )
+        gid = sphere_grad_map.get(str(nd["color"]), "init3dSphere0")
+        glyph_svg.extend(_render_ssr_3d_node_glyph(nd, gid))
 
-    return "\n".join(svg_parts)
+        lbl = str(nd["label"])
+        lbl_esc = html.escape(lbl)
+        pill_w = max(62.0, len(lbl) * 6.8 + 20.0)
+        pill_h = 21.0
+        r_pad = nd["sr"] + 8.5
+        candidates = [
+            (nd["sx"] + r_pad, nd["sy"] - pill_h / 2.0),
+            (nd["sx"] - r_pad - pill_w, nd["sy"] - pill_h / 2.0),
+            (nd["sx"] - pill_w / 2.0, nd["sy"] - r_pad - pill_h),
+            (nd["sx"] - pill_w / 2.0, nd["sy"] + r_pad),
+            (nd["sx"] + r_pad + 4.0, nd["sy"] - r_pad - pill_h * 0.7),
+            (nd["sx"] - r_pad - 4.0 - pill_w, nd["sy"] + r_pad * 0.7),
+        ]
+        chosen = None
+        for lx, ly in candidates:
+            cand = (lx, ly, lx + pill_w, ly + pill_h)
+            if not _overlaps(cand):
+                chosen = cand
+                break
+        if chosen is not None:
+            placed_boxes.append(chosen)
+            lx, ly, _, _ = chosen
+            label_svg.append(
+                f'<rect x="{lx:.1f}" y="{ly:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="6" '
+                f'fill="var(--bg-surface, #FFFFFF)" fill-opacity="0.92" '
+                f'stroke="var(--border-color, #E7E5E4)" stroke-width="1" />'
+            )
+            label_svg.append(
+                f'<circle cx="{lx + 8.5:.1f}" cy="{ly + pill_h / 2.0:.1f}" r="3.0" fill="{nd["color"]}" />'
+            )
+            label_svg.append(
+                f'<text x="{lx + 15.5:.1f}" y="{ly + 14.0:.1f}" '
+                f'fill="var(--text-primary, #1C1917)" font-size="10.5" font-weight="500" '
+                f'font-family="IBM Plex Mono, monospace">{lbl_esc}</text>'
+            )
+
+    return "\n".join(defs + floor_svg + edge_svg + edge_badge_svg + glyph_svg + label_svg)
 
 
 def _build_dashboard_css() -> str:
@@ -1003,13 +1489,30 @@ pre {
 
 .viewport-stage {
   position: relative;
-  height: 380px;
+  height: 440px;
   background-color: var(--bg-surface);
   overflow: hidden;
 }
 
+.viewport-stage-matrix,
+.viewport-stage-tree {
+  height: 380px;
+}
+
+.viewport-webgl-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  display: block;
+  pointer-events: none;
+}
+
 #homology-3d-viewport,
-#relationship-node-map-svg {
+#relationship-node-map-svg,
+#pim-heatmap-svg,
+#phylotree-svg {
   position: relative;
   z-index: 1;
   width: 100%;
@@ -1017,26 +1520,121 @@ pre {
   display: block;
   cursor: grab;
   background: transparent;
+  user-select: none;
+  touch-action: none;
 }
 
 #homology-3d-viewport:active,
-#relationship-node-map-svg:active {
+#relationship-node-map-svg:active,
+#pim-heatmap-svg:active,
+#phylotree-svg:active {
   cursor: grabbing;
 }
 
 .viewport-hud {
   position: absolute;
-  z-index: 2;
+  z-index: 3;
   bottom: 10px;
-  left: 14px;
-  right: 14px;
+  left: 12px;
+  right: 12px;
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   pointer-events: none;
   font-family: var(--font-mono);
-  font-size: 0.71rem;
+  font-size: 0.70rem;
   color: var(--text-secondary);
+}
+
+.viewport-hud > span:first-child {
+  background-color: var(--bg-surface);
+  opacity: 0.92;
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  padding: 2px 8px;
+}
+
+.hud-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hud-pill {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.70rem;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.hud-pill-btn {
+  pointer-events: auto;
+  cursor: pointer;
+  color: var(--viz-teal);
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.hud-pill-btn:hover {
+  background-color: var(--bg-base);
+  border-color: var(--viz-teal);
+}
+
+/* Compact Segmented Zoom & Mode Controls */
+.zoom-ctrl-group,
+.mode-seg-control {
+  display: inline-flex;
+  align-items: center;
+  height: 31px;
+  background-color: var(--bg-base);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  gap: 2px;
+}
+
+.zoom-icon-btn,
+.mode-seg-btn {
+  height: 25px;
+  min-width: 26px;
+  padding: 0 7px;
+  background-color: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.zoom-fit-btn,
+.mode-seg-btn {
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  font-weight: 500;
+  padding: 0 8px;
+}
+
+.zoom-icon-btn:hover,
+.mode-seg-btn:hover {
+  color: var(--text-primary);
+  background-color: var(--bg-surface);
+}
+
+.mode-seg-btn.active {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-color);
 }
 
 .inspector-side-cell {
@@ -1075,16 +1673,53 @@ pre {
 
 /* 2D Positional Conservation Coordinate Plot */
 .chart-stage {
-  padding: 12px 16px 8px 16px;
+  position: relative;
+  padding: 10px 14px 12px 14px;
   background-color: var(--bg-surface);
 }
 
 #conservation-chart-svg {
   width: 100%;
-  height: 196px;
+  height: 256px;
   display: block;
   background: transparent;
   cursor: crosshair;
+  user-select: none;
+  touch-action: none;
+}
+
+.chart-stage.is-panning #conservation-chart-svg {
+  cursor: grabbing;
+}
+
+.chart-footer-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 14px 10px 14px;
+  border-top: 1px solid var(--border-color);
+  background-color: var(--bg-base);
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  color: var(--text-secondary);
+}
+
+.viz-floating-tooltip {
+  position: absolute;
+  z-index: 10;
+  pointer-events: none;
+  padding: 8px 11px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
 }
 
 /* Multi-Track Sequence Alignment Viewer */
@@ -1129,7 +1764,7 @@ pre {
 }
 
 .msa-seq-label-row {
-  height: var(--cell-size);
+  height: max(16px, var(--cell-size));
   padding: 0 14px;
   display: flex;
   justify-content: space-between;
@@ -1179,6 +1814,8 @@ pre {
   align-items: center;
   justify-content: center;
   user-select: none;
+  overflow: visible;
+  white-space: nowrap;
 }
 
 .msa-conservation-track {
@@ -1201,8 +1838,8 @@ pre {
 }
 
 .msa-cons-bar {
-  width: calc(var(--cell-size) - 3px);
-  border-radius: 1px 1px 0 0;
+  width: max(2px, calc(var(--cell-size) - 3px));
+  border-radius: 1.5px 1.5px 0 0;
 }
 
 .msa-sequence-tracks {
@@ -1212,7 +1849,7 @@ pre {
 
 .msa-seq-row {
   display: flex;
-  height: var(--cell-size);
+  height: max(16px, var(--cell-size));
   border-bottom: 1px solid var(--border-color);
 }
 
@@ -1223,7 +1860,7 @@ pre {
 .msa-cell {
   width: var(--cell-size);
   min-width: var(--cell-size);
-  height: var(--cell-size);
+  height: max(16px, var(--cell-size));
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1233,6 +1870,10 @@ pre {
   font-weight: 500;
   cursor: pointer;
   user-select: none;
+}
+
+.msa-lod-overview .msa-cell {
+  font-size: 0 !important;
 }
 
 .msa-cell.highlighted-col {
@@ -1249,6 +1890,10 @@ pre {
   height: 28px;
   background-color: var(--bg-base);
   border-top: 1px solid var(--border-color);
+}
+
+.msa-consensus-track .msa-cell {
+  height: 28px;
 }
 
 /* Flat Bottom Sub-Strips (Replacing Nested Drawers) */
@@ -1322,48 +1967,6 @@ pre {
 .pim-scale-seg {
   flex: 1;
   height: 100%;
-}
-
-.pim-heatmap-container {
-  overflow-x: auto;
-  padding: 14px 20px;
-}
-
-.pim-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 0.77rem;
-}
-
-.pim-table th,
-.pim-table td {
-  border: 1px solid var(--border-color);
-  padding: 8px 10px;
-  text-align: center;
-}
-
-.pim-table th {
-  background-color: var(--bg-base);
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.pim-cell {
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.pim-cell:hover {
-  outline: 1.5px solid var(--text-primary);
-  outline-offset: -1.5px;
-}
-
-.phylotree-container {
-  overflow-x: auto;
-  padding: 12px 16px;
-  background-color: var(--bg-surface);
 }
 
 .newick-raw-details {
@@ -1460,12 +2063,96 @@ pre {
   font-size: 0.76rem;
   line-height: 1.5;
 }
+
+/* Sophisticated Topology Glyphs, Animated Homology Bonds & Tooltips */
+@keyframes edgeDashFlow {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes reticleRotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.edge-flow-active {
+  animation: edgeDashFlow 1.25s linear infinite;
+}
+
+.node-reticle-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: reticleRotate 14s linear infinite;
+}
+
+.rel-map-node,
+.node-3d-glyph,
+.edge-2d-hit,
+.edge-3d-hit,
+.pim-tile-group {
+  cursor: pointer;
+}
+
+.rel-map-node:active {
+  cursor: grabbing;
+}
+
+.legend-glyph-svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.viz-floating-tooltip .tt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-color);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.viz-floating-tooltip .tt-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  color: var(--text-secondary);
+  font-size: 0.70rem;
+}
+
+.viz-floating-tooltip .tt-row strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.viz-floating-tooltip .tt-bar {
+  display: flex;
+  height: 5px;
+  width: 100%;
+  border-radius: 3px;
+  overflow: hidden;
+  margin-top: 5px;
+  background-color: var(--border-color);
+}
 """.strip()
 
 
 def _build_dashboard_js() -> str:
     """Return client-side JS with 3-mode OS theme tracking, 3D/2D topology views, and SSE live updates."""
-    return """
+    return r"""
 (function() {
   const dataEl = document.getElementById("msa-data");
   if (!dataEl) return;
@@ -1499,21 +2186,43 @@ def _build_dashboard_js() -> str:
     resolvedTheme: "light",
     colorScheme: "Semantic",
     consensusThreshold: 0.80,
+    cellSize: 18,
     highlightCol: null,
     highlightSeqId: null,
     motifPattern: "",
     motifMatchedCols: new Set(),
     pimMetric: "global",
     cam3D: {
-      rotX: 0.30,
-      rotY: -0.46,
+      rotX: 0.32,
+      rotY: -0.44,
+      panX: 0,
+      panY: 0,
       zoom: 1.0,
+      dragMode: "orbit",
+      renderer: "svg",
+      webglReady: false,
       autoRotate: false,
       mode: "network",
       edgeThreshold: 15,
       isDragging: false
     },
     map2D: {
+      panX: 0,
+      panY: 0,
+      zoom: 1.0,
+      edgeThreshold: 14
+    },
+    chart: {
+      zoom: 1.0,
+      panRatio: 0.0
+    },
+    pim: {
+      panX: 0,
+      panY: 0,
+      zoom: 1.0
+    },
+    tree: {
+      style: "curved",
       panX: 0,
       panY: 0,
       zoom: 1.0
@@ -1528,12 +2237,68 @@ def _build_dashboard_js() -> str:
     rose: "#E11D48"
   };
 
+  const ALLOWED_SEVERITIES = {
+    validated: true,
+    nominal: true,
+    comparison: true,
+    warning: true,
+    critical: true
+  };
+
   function escapeHtml(val) {
     return String(val == null ? "" : val)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function sanitizeColor(val, fallback) {
+    const s = String(val == null ? "" : val).trim();
+    return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : (fallback || SEMANTIC_COLORS.teal);
+  }
+
+  function sanitizeSeverity(val) {
+    const s = String(val == null ? "nominal" : val).toLowerCase();
+    return ALLOWED_SEVERITIES[s] ? s : "nominal";
+  }
+
+  function safeNum(val, fallback) {
+    return (typeof val === "number" && Number.isFinite(val)) ? val : fallback;
+  }
+
+  function csvCell(val) {
+    const s = String(val == null ? "" : val);
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  function zoomLodLabel(zoom) {
+    if (zoom < 0.85) return "Overview";
+    if (zoom > 1.35) return "Detail";
+    return "Standard";
+  }
+
+  function positionFloatingTooltip(tooltipEl, stageEl, clientX, clientY) {
+    if (!tooltipEl || !stageEl) return;
+    const rect = stageEl.getBoundingClientRect();
+    let left = clientX - rect.left + 12;
+    let top = clientY - rect.top + 12;
+    const maxL = Math.max(8, rect.width - (tooltipEl.offsetWidth || 180) - 8);
+    const maxT = Math.max(8, rect.height - (tooltipEl.offsetHeight || 80) - 8);
+    left = Math.max(8, Math.min(maxL, left));
+    top = Math.max(8, Math.min(maxT, top));
+    tooltipEl.style.left = left.toFixed(0) + "px";
+    tooltipEl.style.top = top.toFixed(0) + "px";
+  }
+
+  function svgArcPath(cx, cy, r, a0, a1) {
+    const x0 = cx + Math.cos(a0) * r;
+    const y0 = cy + Math.sin(a0) * r;
+    const x1 = cx + Math.cos(a1) * r;
+    const y1 = cy + Math.sin(a1) * r;
+    const large = (a1 - a0) > Math.PI ? 1 : 0;
+    return "M " + x0.toFixed(1) + " " + y0.toFixed(1) + " A " + r.toFixed(1) + " " + r.toFixed(1) + " 0 " + large + " 1 " + x1.toFixed(1) + " " + y1.toFixed(1);
   }
 
   function hexToRgb(hex) {
@@ -1703,25 +2468,35 @@ def _build_dashboard_js() -> str:
       const tr = document.createElement("tr");
       tr.className = "input-profile-row" + (UIState.highlightSeqId === prof.id ? " active-seq-row" : "");
       tr.dataset.seqId = prof.id;
-      const c = prof.composition_pct;
-      const sevClass = "state-" + (prof.severity || "nominal");
+      const c = prof.composition_pct || {};
+      const ch = safeNum(c.hydrophobic, 0);
+      const cp = safeNum(c.polar, 0);
+      const cb = safeNum(c.basic, 0);
+      const ca = safeNum(c.acidic, 0);
+      const cs = safeNum(c.special, 0);
+      const gravy = safeNum(prof.gravy_hydropathy, 0);
+      const unalignedLen = safeNum(prof.unaligned_length, 0);
+      const alignedLen = safeNum(prof.aligned_length, 0);
+      const insertedGaps = safeNum(prof.inserted_gaps, 0);
+      const nodeColor = sanitizeColor(prof.node_color, SEMANTIC_COLORS.teal);
+      const sevClass = "state-" + sanitizeSeverity(prof.severity);
       tr.innerHTML =
-        "<td><span class='legend-swatch' style='background:" + escapeHtml(prof.node_color) + ";margin-right:7px;'></span><strong>[" + (idx + 1) + "] " + escapeHtml(prof.id) + "</strong></td>" +
-        "<td><span class='state-token " + sevClass + "'>" + escapeHtml(prof.category || "NOMINAL") + "</span></td>" +
-        "<td>" + prof.unaligned_length + " aa</td>" +
-        "<td>" + prof.aligned_length + " cols (+" + prof.inserted_gaps + " gaps)</td>" +
-        "<td>" + (prof.gravy_hydropathy >= 0 ? "+" : "") + prof.gravy_hydropathy.toFixed(3) + "</td>" +
+        "<td><span class=\"legend-swatch\" style=\"background:" + nodeColor + ";margin-right:7px;\"></span><strong>[" + (idx + 1) + "] " + escapeHtml(prof.id) + "</strong></td>" +
+        "<td><span class=\"state-token " + sevClass + "\">" + escapeHtml(prof.category || "NOMINAL") + "</span></td>" +
+        "<td>" + unalignedLen + " aa</td>" +
+        "<td>" + alignedLen + " cols (+" + insertedGaps + " gaps)</td>" +
+        "<td>" + (gravy >= 0 ? "+" : "") + gravy.toFixed(3) + "</td>" +
         "<td>" +
-          "<div class='comp-bar-stack' title='Hydrophobic: " + c.hydrophobic + "% | Polar: " + c.polar + "% | Basic: " + c.basic + "% | Acidic: " + c.acidic + "% | Special: " + c.special + "%'>" +
-            "<div style='width:" + c.hydrophobic + "%;background:" + SEMANTIC_COLORS.teal + ";'></div>" +
-            "<div style='width:" + c.polar + "%;background:" + SEMANTIC_COLORS.emerald + ";'></div>" +
-            "<div style='width:" + c.basic + "%;background:" + SEMANTIC_COLORS.indigo + ";'></div>" +
-            "<div style='width:" + c.acidic + "%;background:" + SEMANTIC_COLORS.rose + ";'></div>" +
-            "<div style='width:" + c.special + "%;background:" + SEMANTIC_COLORS.amber + ";'></div>" +
+          "<div class=\"comp-bar-stack\" title=\"Hydrophobic: " + ch + "% | Polar: " + cp + "% | Basic: " + cb + "% | Acidic: " + ca + "% | Special: " + cs + "%\">" +
+            "<div style=\"width:" + ch + "%;background:" + SEMANTIC_COLORS.teal + ";\"></div>" +
+            "<div style=\"width:" + cp + "%;background:" + SEMANTIC_COLORS.emerald + ";\"></div>" +
+            "<div style=\"width:" + cb + "%;background:" + SEMANTIC_COLORS.indigo + ";\"></div>" +
+            "<div style=\"width:" + ca + "%;background:" + SEMANTIC_COLORS.rose + ";\"></div>" +
+            "<div style=\"width:" + cs + "%;background:" + SEMANTIC_COLORS.amber + ";\"></div>" +
           "</div>" +
         "</td>" +
-        "<td style='color:var(--text-secondary);'>" +
-          "H:" + c.hydrophobic + "% P:" + c.polar + "% B:" + c.basic + "% A:" + c.acidic + "% S:" + c.special + "%" +
+        "<td style=\"color:var(--text-secondary);\">" +
+          "H:" + ch + "% P:" + cp + "% B:" + cb + "% A:" + ca + "% S:" + cs + "%" +
         "</td>";
       tr.addEventListener("click", function() {
         toggleSequenceHighlight(prof.id);
@@ -1730,7 +2505,17 @@ def _build_dashboard_js() -> str:
     });
   }
 
-  // 2. Quantitative 2D Positional Conservation & Entropy Coordinate Plot
+  // 2. Quantitative 2D Positional Conservation & Entropy Coordinate Plot (with Horizontal Zoom & Pan)
+  let chartWindow = { startIdx: 0, endIdx: 1, padL: 48, padR: 20, W: 1200 };
+
+  function updateChartHud() {
+    const hud = document.getElementById("chart-zoom-hud");
+    if (!hud) return;
+    const z = UIState.chart.zoom;
+    const tier = z <= 1.05 ? "Overview" : (z <= 2.5 ? "Region" : "Detail");
+    hud.textContent = z.toFixed(1) + "x · " + tier;
+  }
+
   function renderConservationCoordinatePlot() {
     const svg = document.getElementById("conservation-chart-svg");
     if (!svg || !MSA.columns || MSA.columns.length === 0) return;
@@ -1738,99 +2523,208 @@ def _build_dashboard_js() -> str:
     const tokens = getThemeTokens();
     const cols = MSA.columns;
     const W = 1200;
-    const H = 196;
+    const H = 224;
     const padL = 48;
     const padR = 20;
     const padT = 16;
-    const padB = 30;
+    const padB = 34;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const maxIdx = Math.max(1, cols.length - 1);
+    const totalSpan = Math.max(1, cols.length - 1);
+    const visibleSpan = Math.max(1, totalSpan / Math.max(1.0, UIState.chart.zoom));
+    const maxStart = Math.max(0, totalSpan - visibleSpan);
+    const startIdx = Math.max(0, Math.min(maxStart, UIState.chart.panRatio * maxStart));
+    const endIdx = Math.min(totalSpan, startIdx + visibleSpan);
+    chartWindow = { startIdx: startIdx, endIdx: endIdx, padL: padL, padR: padR, W: W };
 
+    const viewSpan = Math.max(1e-6, endIdx - startIdx);
     function xAt(idx) {
-      return padL + (idx / maxIdx) * plotW;
+      return padL + ((idx - startIdx) / viewSpan) * plotW;
     }
     function yAt(val) {
       return padT + (1.0 - Math.max(0, Math.min(1, val))) * plotH;
     }
 
     const parts = [];
-    // Quantitative horizontal & vertical coordinate gridlines (#E7E5E4 light / #292A30 dark)
+    parts.push('<defs><clipPath id="cons-chart-clip"><rect x="' + padL + '" y="' + (padT - 6) + '" width="' + plotW + '" height="' + (plotH + 12) + '" /></clipPath></defs>');
+
     [0.0, 0.25, 0.50, 0.75, 1.0].forEach(function(tick) {
       const y = yAt(tick).toFixed(1);
       parts.push('<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '" stroke="' + tokens.border + '" stroke-width="1" />');
       parts.push('<text x="' + (padL - 8) + '" y="' + (parseFloat(y) + 3.5).toFixed(1) + '" text-anchor="end" fill="' + tokens.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10">' + tick.toFixed(2) + '</text>');
     });
 
-    const xStep = cols.length > 120 ? 20 : 10;
-    for (let c = 0; c < cols.length; c++) {
+    const firstVis = Math.max(0, Math.floor(startIdx));
+    const lastVis = Math.min(cols.length - 1, Math.ceil(endIdx));
+    const visCount = Math.max(1, lastVis - firstVis + 1);
+    const xStep = visCount > 120 ? 20 : (visCount > 40 ? 10 : (visCount > 15 ? 5 : 1));
+    for (let c = firstVis; c <= lastVis; c++) {
       const pos = cols[c].position;
-      if (pos === 1 || pos % xStep === 0 || c === cols.length - 1) {
+      if (c === firstVis || pos % xStep === 0 || c === lastVis) {
         const x = xAt(c).toFixed(1);
         parts.push('<line x1="' + x + '" y1="' + padT + '" x2="' + x + '" y2="' + (H - padB) + '" stroke="' + tokens.border + '" stroke-width="1" />');
-        parts.push('<text x="' + x + '" y="' + (H - 10) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10">' + pos + '</text>');
+        parts.push('<text x="' + x + '" y="' + (H - 12) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10">' + pos + '</text>');
       }
     }
 
-    // Energetic Amber moderate conservation threshold line (0.45)
     const yThresh = yAt(0.45).toFixed(1);
     parts.push('<line x1="' + padL + '" y1="' + yThresh + '" x2="' + (W - padR) + '" y2="' + yThresh + '" stroke="' + SEMANTIC_COLORS.amber + '" stroke-width="1" stroke-dasharray="4 4" stroke-opacity="0.75" />');
 
-    // Primary Conservation Series (#0D9488 Vibrant Teal) + Comparison Normalized Entropy Series (#4F46E5 Vivid Indigo)
     const consPts = [];
-    const areaPts = [padL.toFixed(1) + "," + (H - padB).toFixed(1)];
+    const areaPts = [];
     const entPts = [];
     const log2_20 = 4.321928;
+    const cMin = Math.max(0, firstVis - 1);
+    const cMax = Math.min(cols.length - 1, lastVis + 1);
 
-    cols.forEach(function(col, idx) {
+    for (let idx = cMin; idx <= cMax; idx++) {
+      const col = cols[idx];
       const cx = xAt(idx).toFixed(1);
-      const cy = yAt(col.conservation_score).toFixed(1);
+      const cy = yAt(safeNum(col.conservation_score, 0)).toFixed(1);
+      if (areaPts.length === 0) areaPts.push(cx + "," + (H - padB).toFixed(1));
       consPts.push(cx + "," + cy);
       areaPts.push(cx + "," + cy);
-
-      const normEnt = Math.min(1.0, col.shannon_entropy / log2_20);
+      const normEnt = Math.min(1.0, safeNum(col.shannon_entropy, 0) / log2_20);
       entPts.push(cx + "," + yAt(normEnt).toFixed(1));
-    });
-    areaPts.push((W - padR).toFixed(1) + "," + (H - padB).toFixed(1));
+    }
+    if (cMax >= cMin) {
+      areaPts.push(xAt(cMax).toFixed(1) + "," + (H - padB).toFixed(1));
+    }
 
-    parts.push('<polygon points="' + areaPts.join(" ") + '" fill="' + hexToRgbaStr(SEMANTIC_COLORS.teal, tokens.isDark ? 0.16 : 0.11) + '" />');
+    parts.push('<g clip-path="url(#cons-chart-clip)">');
+    if (areaPts.length > 2) {
+      parts.push('<polygon points="' + areaPts.join(" ") + '" fill="' + hexToRgbaStr(SEMANTIC_COLORS.teal, tokens.isDark ? 0.16 : 0.11) + '" />');
+    }
     parts.push('<polyline fill="none" stroke="' + SEMANTIC_COLORS.indigo + '" stroke-opacity="0.65" stroke-width="1.35" points="' + entPts.join(" ") + '" />');
     parts.push('<polyline fill="none" stroke="' + SEMANTIC_COLORS.teal + '" stroke-width="1.9" points="' + consPts.join(" ") + '" />');
 
-    // Functional Emerald invariant site markers
-    cols.forEach(function(col, idx) {
+    for (let idx = cMin; idx <= cMax; idx++) {
+      const col = cols[idx];
       if (col.is_invariant) {
-        parts.push('<circle cx="' + xAt(idx).toFixed(1) + '" cy="' + yAt(col.conservation_score).toFixed(1) + '" r="3.4" fill="' + SEMANTIC_COLORS.emerald + '" stroke="' + tokens.bgSurface + '" stroke-width="1" />');
+        parts.push('<circle cx="' + xAt(idx).toFixed(1) + '" cy="' + yAt(safeNum(col.conservation_score, 0)).toFixed(1) + '" r="3.4" fill="' + SEMANTIC_COLORS.emerald + '" stroke="' + tokens.bgSurface + '" stroke-width="1" />');
       }
-    });
+    }
 
-    // Deep Rose mapped functional coordinate pins
     const mapped = (MSA.features && MSA.features.mapped_features) || [];
     mapped.forEach(function(feat) {
       if (feat.status === "mapped" && feat.alignment_column_index != null) {
         const fx = xAt(feat.alignment_column_index).toFixed(1);
-        const fy = yAt(feat.column_conservation || 1.0).toFixed(1);
+        const consVal = (typeof feat.column_conservation === "number" && Number.isFinite(feat.column_conservation)) ? feat.column_conservation : 1.0;
+        const fy = yAt(consVal).toFixed(1);
         parts.push('<line x1="' + fx + '" y1="' + padT + '" x2="' + fx + '" y2="' + (H - padB) + '" stroke="' + SEMANTIC_COLORS.rose + '" stroke-width="1.25" stroke-opacity="0.65" />');
         parts.push('<circle cx="' + fx + '" cy="' + fy + '" r="4.6" fill="' + SEMANTIC_COLORS.rose + '" stroke="' + tokens.bgSurface + '" stroke-width="1.5" />');
       }
     });
 
-    // Selected column cursor
     if (UIState.highlightCol !== null && UIState.highlightCol >= 0 && UIState.highlightCol < cols.length) {
       const hx = xAt(UIState.highlightCol).toFixed(1);
       parts.push('<line x1="' + hx + '" y1="' + padT + '" x2="' + hx + '" y2="' + (H - padB) + '" stroke="' + SEMANTIC_COLORS.amber + '" stroke-width="1.8" />');
     }
+    parts.push("</g>");
 
     svg.setAttribute("viewBox", "0 0 " + W + " " + H);
     svg.innerHTML = parts.join("");
+    updateChartHud();
+  }
 
-    svg.onclick = function(e) {
+  function initConservationChartControls() {
+    const svg = document.getElementById("conservation-chart-svg");
+    const stage = document.getElementById("conservation-chart-stage");
+    const tooltip = document.getElementById("conservation-chart-tooltip");
+    const zoomInBtn = document.getElementById("chart-zoom-in-btn");
+    const zoomOutBtn = document.getElementById("chart-zoom-out-btn");
+    const zoomFitBtn = document.getElementById("chart-zoom-fit-btn");
+    if (!svg) return;
+
+    function clientXToColIndex(clientX) {
       const rect = svg.getBoundingClientRect();
-      const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * W;
-      const ratio = (relX - padL) / plotW;
-      const colIdx = Math.round(Math.max(0, Math.min(1, ratio)) * maxIdx);
-      inspectColumn(colIdx, true);
-    };
+      const relX = ((clientX - rect.left) / Math.max(1, rect.width)) * chartWindow.W;
+      const plotW = chartWindow.W - chartWindow.padL - chartWindow.padR;
+      const ratio = Math.max(0, Math.min(1, (relX - chartWindow.padL) / Math.max(1, plotW)));
+      const idx = Math.round(chartWindow.startIdx + ratio * (chartWindow.endIdx - chartWindow.startIdx));
+      return Math.max(0, Math.min((MSA.columns || []).length - 1, idx));
+    }
+
+    function applyChartZoom(nextZoom, anchorRatio) {
+      const clamped = Math.max(1.0, Math.min(12.0, nextZoom));
+      const totalSpan = Math.max(1, (MSA.columns || []).length - 1);
+      const anchor = (typeof anchorRatio === "number") ? anchorRatio : 0.5;
+      const focalCol = chartWindow.startIdx + anchor * (chartWindow.endIdx - chartWindow.startIdx);
+      UIState.chart.zoom = clamped;
+      const nextSpan = totalSpan / clamped;
+      const maxStart = Math.max(0, totalSpan - nextSpan);
+      const nextStart = focalCol - anchor * nextSpan;
+      UIState.chart.panRatio = maxStart > 0 ? Math.max(0, Math.min(1, nextStart / maxStart)) : 0;
+      renderConservationCoordinatePlot();
+    }
+
+    let dragging = false;
+    let moved = false;
+    let dragStartX = 0;
+    let startPanRatio = 0;
+
+    svg.addEventListener("mousedown", function(e) {
+      dragging = true;
+      moved = false;
+      dragStartX = e.clientX;
+      startPanRatio = UIState.chart.panRatio;
+      if (stage) stage.classList.add("is-panning");
+    });
+
+    window.addEventListener("mousemove", function(e) {
+      if (!dragging || UIState.chart.zoom <= 1.01) return;
+      const dx = e.clientX - dragStartX;
+      if (Math.abs(dx) > 3) moved = true;
+      const rect = svg.getBoundingClientRect();
+      const deltaFrac = -dx / Math.max(1, rect.width);
+      const scalePan = 1.0 / Math.max(0.05, 1.0 - 1.0 / UIState.chart.zoom);
+      UIState.chart.panRatio = Math.max(0, Math.min(1, startPanRatio + deltaFrac * scalePan));
+      renderConservationCoordinatePlot();
+    });
+
+    window.addEventListener("mouseup", function() {
+      dragging = false;
+      if (stage) stage.classList.remove("is-panning");
+    });
+
+    svg.addEventListener("mousemove", function(e) {
+      if (!tooltip || !stage || !MSA.columns || MSA.columns.length === 0) return;
+      const idx = clientXToColIndex(e.clientX);
+      const col = MSA.columns[idx];
+      if (!col) return;
+      tooltip.innerHTML =
+        "<div class=\"tt-head\"><span>Col " + safeNum(col.position, idx + 1) + "</span><span>" + escapeHtml(col.consensus_aa) + "</span></div>" +
+        "<div class=\"tt-row\"><span>Conservation C</span><strong>" + safeNum(col.conservation_score, 0).toFixed(4) + "</strong></div>" +
+        "<div class=\"tt-row\"><span>Entropy H</span><strong>" + safeNum(col.shannon_entropy, 0).toFixed(4) + " bits</strong></div>" +
+        "<div class=\"tt-row\"><span>Gap Rate</span><strong>" + (safeNum(col.gap_rate, 0) * 100).toFixed(1) + "%</strong></div>";
+      tooltip.classList.remove("hidden");
+      positionFloatingTooltip(tooltip, stage, e.clientX, e.clientY);
+    });
+
+    svg.addEventListener("mouseleave", function() {
+      if (tooltip) tooltip.classList.add("hidden");
+    });
+
+    svg.addEventListener("click", function(e) {
+      if (moved) return;
+      inspectColumn(clientXToColIndex(e.clientX), true);
+    });
+
+    svg.addEventListener("wheel", function(e) {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      const anchor = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const factor = e.deltaY < 0 ? 1.25 : 0.8;
+      applyChartZoom(UIState.chart.zoom * factor, anchor);
+    }, { passive: false });
+
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { applyChartZoom(UIState.chart.zoom * 1.4, 0.5); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { applyChartZoom(UIState.chart.zoom / 1.4, 0.5); });
+    if (zoomFitBtn) zoomFitBtn.addEventListener("click", function() {
+      UIState.chart.zoom = 1.0;
+      UIState.chart.panRatio = 0.0;
+      renderConservationCoordinatePlot();
+    });
   }
 
   // 3. Multi-Track Sequence Alignment Viewer (Preserving Horizontal Scroll)
@@ -1897,8 +2791,8 @@ def _build_dashboard_js() -> str:
       labelRow.dataset.seqId = seqObj.id;
       labelRow.title = seqObj.description;
       labelRow.innerHTML =
-        "<span style='overflow:hidden;text-overflow:ellipsis;'><i class='legend-swatch' style='background:" + st.color + ";margin-right:6px;'></i>" + escapeHtml(seqObj.id) + "</span>" +
-        "<span style='color:var(--text-secondary);margin-left:6px;'>" + seqObj.unaligned_length + "aa</span>";
+        "<span style=\"overflow:hidden;text-overflow:ellipsis;\"><i class=\"legend-swatch\" style=\"background:" + sanitizeColor(st.color, SEMANTIC_COLORS.teal) + ";margin-right:6px;\"></i>" + escapeHtml(seqObj.id) + "</span>" +
+        "<span style=\"color:var(--text-secondary);margin-left:6px;\">" + safeNum(seqObj.unaligned_length, 0) + "aa</span>";
       labelRow.addEventListener("click", function() {
         toggleSequenceHighlight(seqObj.id);
       });
@@ -1968,8 +2862,8 @@ def _build_dashboard_js() -> str:
         return "<code>" + escapeHtml(s.id.split("|").pop()) + ":<strong>" + escapeHtml(s.aligned_sequence[colIdx]) + "</strong></code>";
       }).join(" | ");
       bodyEl.innerHTML =
-        "<div class='mono-inline' style='color:var(--text-primary);'>H = " + col.shannon_entropy.toFixed(4) + " bits | C = " + col.conservation_score.toFixed(4) + " | Gap Rate = " + (col.gap_rate * 100).toFixed(1) + "% | Counts: [" + escapeHtml(distParts) + "]</div>" +
-        "<div style='margin-top:5px;'>" + perSeqItems + "</div>";
+        "<div class=\"mono-inline\" style=\"color:var(--text-primary);\">H = " + safeNum(col.shannon_entropy, 0).toFixed(4) + " bits | C = " + safeNum(col.conservation_score, 0).toFixed(4) + " | Gap Rate = " + (safeNum(col.gap_rate, 0) * 100).toFixed(1) + "% | Counts: [" + escapeHtml(distParts) + "]</div>" +
+        "<div style=\"margin-top:5px;\">" + perSeqItems + "</div>";
     }
 
     renderAlignmentTracks();
@@ -1994,22 +2888,22 @@ def _build_dashboard_js() -> str:
     const prof = (MSA.input_profiles || []).find(function(p) { return p.id === seqId; });
     if (idx < 0) return;
 
-    const row = MSA.identity_matrices.coverage[idx] || MSA.identity_matrices.global[idx];
+    const row = MSA.identity_matrices.coverage[idx] || MSA.identity_matrices.global[idx] || [];
     const neighbors = [];
     for (let j = 0; j < row.length; j++) {
       if (j !== idx) {
-        neighbors.push({ id: MSA.identity_matrices.sequence_ids[j], pct: row[j] });
+        neighbors.push({ id: MSA.identity_matrices.sequence_ids[j], pct: safeNum(row[j], 0) });
       }
     }
     neighbors.sort(function(a, b) { return b.pct - a.pct; });
     const topStr = neighbors.map(function(n) {
-      return "<div class='mono-inline' style='display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--border-color);'><span>" + escapeHtml(n.id.split("|").pop()) + "</span><strong>" + n.pct.toFixed(1) + "%</strong></div>";
+      return "<div class=\"mono-inline\" style=\"display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--border-color);\"><span>" + escapeHtml(String(n.id).split("|").pop()) + "</span><strong>" + n.pct.toFixed(1) + "%</strong></div>";
     }).join("");
 
     box.innerHTML =
-      "<div class='mono-inline' style='font-weight:600;color:var(--text-primary);'>" + escapeHtml(seqId) + "</div>" +
-      "<div class='mono-inline' style='font-size:0.73rem;color:var(--text-secondary);margin:4px 0 8px 0;'>Len: " + (prof ? prof.unaligned_length : "--") + "aa | GRAVY: " + (prof ? prof.gravy_hydropathy.toFixed(3) : "--") + "</div>" +
-      "<div style='font-size:0.72rem;font-weight:600;color:var(--text-secondary);margin-bottom:4px;'>COVERAGE IDENTITY RANKING</div>" +
+      "<div class=\"mono-inline\" style=\"font-weight:600;color:var(--text-primary);\">" + escapeHtml(seqId) + "</div>" +
+      "<div class=\"mono-inline\" style=\"font-size:0.73rem;color:var(--text-secondary);margin:4px 0 8px 0;\">Len: " + (prof ? safeNum(prof.unaligned_length, 0) : "--") + "aa | GRAVY: " + (prof ? safeNum(prof.gravy_hydropathy, 0).toFixed(3) : "--") + "</div>" +
+      "<div style=\"font-size:0.72rem;font-weight:600;color:var(--text-secondary);margin-bottom:4px;\">COVERAGE IDENTITY RANKING</div>" +
       topStr;
   }
 
@@ -2037,13 +2931,20 @@ def _build_dashboard_js() -> str:
     UIState.highlightSeqId = (UIState.highlightSeqId === seqId) ? null : seqId;
     renderInputProfiles();
     renderAlignmentTracks();
+    renderPimMatrix(UIState.pimMetric);
     updateSelectedNodePanel(UIState.highlightSeqId);
     updateTreeSelectionVisuals();
     request3DRedraw();
     request2DMapRedraw();
   }
 
-  // 5. Pairwise Identity Matrix (Smooth Surface -> Teal -> Indigo -> Rose Heatmap)
+  // 5. Pairwise Identity Matrix (Interactive Vector SVG Heatmap with Zoom & Pan)
+  function updatePimHud() {
+    const hud = document.getElementById("pim-zoom-hud");
+    if (!hud) return;
+    hud.textContent = Math.round(UIState.pim.zoom * 100) + "% · " + zoomLodLabel(UIState.pim.zoom);
+  }
+
   function renderPimScaleLegend() {
     const scaleEl = document.getElementById("pim-scale-bar");
     if (!scaleEl) return;
@@ -2052,29 +2953,29 @@ def _build_dashboard_js() -> str:
     for (let s = 0; s < steps; s++) {
       const pct = (s / (steps - 1)) * 100.0;
       const st = getHeatmapCellStyle(pct);
-      htmlStr += "<span class='pim-scale-seg' style='background-color:" + st.bg + ";'></span>";
+      htmlStr += "<span class=\"pim-scale-seg\" style=\"background-color:" + sanitizeColor(st.bg) + ";\"></span>";
     }
     scaleEl.innerHTML = htmlStr;
   }
 
   function renderPimMatrix(metricKey) {
     UIState.pimMetric = metricKey || UIState.pimMetric || "global";
-    const container = document.getElementById("pim-heatmap-container");
+    const svg = document.getElementById("pim-heatmap-svg");
     const consValEl = document.getElementById("pim-conservation-index-val");
     const meanValEl = document.getElementById("pim-active-mean-val");
     const tooltipEl = document.getElementById("pim-tooltip");
-    if (!container) return;
+    if (!svg || !MSA.identity_matrices) return;
 
     renderPimScaleLegend();
 
-    if (consValEl) {
-      consValEl.textContent = MSA.summary.conservation_index.toFixed(2) + "% (" + MSA.summary.invariant_columns + "/" + MSA.summary.alignment_length + ")";
+    if (consValEl && MSA.summary) {
+      consValEl.textContent = safeNum(MSA.summary.conservation_index, 0).toFixed(2) + "% (" + safeNum(MSA.summary.invariant_columns, 0) + "/" + safeNum(MSA.summary.alignment_length, 0) + ")";
     }
 
-    const ids = MSA.identity_matrices.sequence_ids;
-    let matrix = MSA.identity_matrices.global;
-    if (UIState.pimMetric === "coverage") matrix = MSA.identity_matrices.coverage;
-    else if (UIState.pimMetric === "overlap") matrix = MSA.identity_matrices.overlap;
+    const ids = MSA.identity_matrices.sequence_ids || [];
+    let matrix = MSA.identity_matrices.global || [];
+    if (UIState.pimMetric === "coverage") matrix = MSA.identity_matrices.coverage || matrix;
+    else if (UIState.pimMetric === "overlap") matrix = MSA.identity_matrices.overlap || matrix;
     else if (UIState.pimMetric === "external" && MSA.identity_matrices.external_pim) {
       matrix = MSA.identity_matrices.external_pim;
     }
@@ -2083,7 +2984,7 @@ def _build_dashboard_js() -> str:
     let offDiagCount = 0;
     for (let i = 0; i < ids.length; i++) {
       for (let j = 0; j < ids.length; j++) {
-        if (i !== j) {
+        if (i !== j && matrix[i] && typeof matrix[i][j] === "number" && Number.isFinite(matrix[i][j])) {
           offDiagSum += matrix[i][j];
           offDiagCount++;
         }
@@ -2094,49 +2995,154 @@ def _build_dashboard_js() -> str:
       meanValEl.textContent = meanPct.toFixed(2) + "%";
     }
 
-    let htmlStr = "<table class='pim-table'><thead><tr><th>Sequence</th>";
-    ids.forEach(function(id, idx) {
-      htmlStr += "<th title='" + escapeHtml(id) + "'>[" + (idx + 1) + "] " + escapeHtml(id.split("|").pop()) + "</th>";
-    });
-    htmlStr += "</tr></thead><tbody>";
+    const tokens = getThemeTokens();
+    const n = ids.length;
+    const W = 640;
+    const H = 360;
+    const padL = Math.min(180, Math.max(96, 130));
+    const padT = 62;
+    const padR = 16;
+    const padB = 34;
+    const availW = Math.max(120, W - padL - padR);
+    const availH = Math.max(120, H - padT - padB);
+    const tileSize = Math.max(10, Math.min(54, Math.min(availW / Math.max(1, n), availH / Math.max(1, n))));
+    const gridW = tileSize * n;
+    const gridH = tileSize * n;
+    const originX = padL + Math.max(0, (availW - gridW) * 0.5);
+    const originY = padT + Math.max(0, (availH - gridH) * 0.5);
 
-    for (let i = 0; i < ids.length; i++) {
-      htmlStr += "<tr><th style='text-align:left;' title='" + escapeHtml(ids[i]) + "'>[" + (i + 1) + "] " + escapeHtml(ids[i].split("|").pop()) + "</th>";
-      for (let j = 0; j < ids.length; j++) {
-        const val = matrix[i][j];
-        const cellStyle = getHeatmapCellStyle(val);
-        htmlStr += "<td class='pim-cell' data-row='" + i + "' data-col='" + j + "' style='background-color:" + cellStyle.bg + ";color:" + cellStyle.fg + ";'>" + val.toFixed(1) + "%</td>";
+    const cx = W / 2;
+    const cy = H / 2;
+    const tx = UIState.pim.panX;
+    const ty = UIState.pim.panY;
+    const k = UIState.pim.zoom;
+
+    const parts = [
+      '<g id="pim-world" transform="translate(' + (cx + tx).toFixed(1) + ',' + (cy + ty).toFixed(1) + ') scale(' + k.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')">'
+    ];
+
+    const lblFont = Math.max(7.5, Math.min(10.5, tileSize * 0.28)).toFixed(1);
+    const valFont = Math.max(7.5, Math.min(11.0, tileSize * 0.30)).toFixed(1);
+    const showCellText = (tileSize * k) >= 24;
+
+    for (let i = 0; i < n; i++) {
+      const shortName = String(ids[i]).split("|").pop();
+      const dispName = "[" + (i + 1) + "] " + (shortName.length > 14 ? shortName.slice(0, 13) + ".." : shortName);
+      const isRowSel = (UIState.highlightSeqId === ids[i]);
+      const rx = originX + i * tileSize + tileSize / 2;
+      const ry = originY + i * tileSize + tileSize / 2;
+
+      parts.push(
+        '<text x="' + (originX - 8).toFixed(1) + '" y="' + (ry + 3.5).toFixed(1) + '" text-anchor="end" ' +
+        'fill="' + (isRowSel ? SEMANTIC_COLORS.amber : tokens.textPrimary) + '" font-size="' + lblFont + '" ' +
+        'font-weight="' + (isRowSel ? "700" : "500") + '" font-family="IBM Plex Mono, monospace">' +
+        '<title>' + escapeHtml(ids[i]) + '</title>' + escapeHtml(dispName) + '</text>'
+      );
+      parts.push(
+        '<text x="' + rx.toFixed(1) + '" y="' + (originY - 8).toFixed(1) + '" text-anchor="start" ' +
+        'transform="rotate(-32 ' + rx.toFixed(1) + ' ' + (originY - 8).toFixed(1) + ')" ' +
+        'fill="' + (isRowSel ? SEMANTIC_COLORS.amber : tokens.textSecondary) + '" font-size="' + lblFont + '" ' +
+        'font-weight="' + (isRowSel ? "700" : "500") + '" font-family="IBM Plex Mono, monospace">' +
+        '<title>' + escapeHtml(ids[i]) + '</title>[' + (i + 1) + '] ' + escapeHtml(shortName.slice(0, 10)) + '</text>'
+      );
+
+      for (let j = 0; j < n; j++) {
+        const rawVal = (matrix[i] && typeof matrix[i][j] === "number" && Number.isFinite(matrix[i][j])) ? matrix[i][j] : 0.0;
+        const cellStyle = getHeatmapCellStyle(rawVal);
+        const x = originX + j * tileSize;
+        const y = originY + i * tileSize;
+        const selBorder = (UIState.highlightSeqId === ids[i] || UIState.highlightSeqId === ids[j]) ? SEMANTIC_COLORS.amber : tokens.border;
+        const selStrokeW = (UIState.highlightSeqId === ids[i] || UIState.highlightSeqId === ids[j]) ? "1.4" : "0.7";
+        parts.push(
+          '<g class="pim-tile-group" data-row="' + i + '" data-col="' + j + '">' +
+            '<title>' + escapeHtml(ids[i]) + ' vs ' + escapeHtml(ids[j]) + ': ' + rawVal.toFixed(2) + '%</title>' +
+            '<rect x="' + (x + 0.8).toFixed(1) + '" y="' + (y + 0.8).toFixed(1) + '" width="' + Math.max(2, tileSize - 1.6).toFixed(1) + '" height="' + Math.max(2, tileSize - 1.6).toFixed(1) + '" rx="3" fill="' + sanitizeColor(cellStyle.bg) + '" stroke="' + selBorder + '" stroke-width="' + selStrokeW + '" />' +
+            (showCellText ? '<text x="' + (x + tileSize / 2).toFixed(1) + '" y="' + (y + tileSize / 2 + 3.5).toFixed(1) + '" text-anchor="middle" fill="' + sanitizeColor(cellStyle.fg, "#1C1917") + '" font-size="' + valFont + '" font-weight="600" font-family="IBM Plex Mono, monospace">' + rawVal.toFixed(1) + '%</text>' : '') +
+          '</g>'
+        );
       }
-      htmlStr += "</tr>";
     }
-    htmlStr += "</tbody></table>";
-    container.innerHTML = htmlStr;
+    parts.push("</g>");
 
-    container.querySelectorAll(".pim-cell").forEach(function(cell) {
-      cell.addEventListener("mouseenter", function() {
-        const r = parseInt(cell.dataset.row, 10);
-        const c = parseInt(cell.dataset.col, 10);
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.innerHTML = parts.join("");
+    updatePimHud();
+
+    svg.querySelectorAll(".pim-tile-group").forEach(function(tile) {
+      tile.addEventListener("mouseenter", function() {
+        const r = parseInt(tile.getAttribute("data-row"), 10);
+        const c = parseInt(tile.getAttribute("data-col"), 10);
         const idA = ids[r];
         const idB = ids[c];
         const detail = (MSA.identity_matrices.pairwise_details || []).find(function(d) {
           return (d.seq_a === idA && d.seq_b === idB) || (d.seq_a === idB && d.seq_b === idA);
         });
         if (tooltipEl) {
+          const valRC = (matrix[r] && typeof matrix[r][c] === "number" && Number.isFinite(matrix[r][c])) ? matrix[r][c] : 0.0;
           if (r === c) {
-            tooltipEl.innerHTML = "<span class='mono-inline' style='color:var(--text-primary);'>" + escapeHtml(idA) + " (Self Identity)</span> - 100.0% across " + MSA.sequences[r].unaligned_length + " residues.";
+            const seqLen = (MSA.sequences && MSA.sequences[r]) ? safeNum(MSA.sequences[r].unaligned_length, 0) : 0;
+            tooltipEl.innerHTML = "<span class=\"mono-inline\" style=\"color:var(--text-primary);\">" + escapeHtml(idA) + " (Self Identity)</span> - 100.0% across " + seqLen + " residues.";
           } else if (detail) {
             tooltipEl.innerHTML =
-              "<span class='mono-inline' style='color:var(--text-primary);'><strong>" + escapeHtml(idA.split("|").pop()) + " &lt;-&gt; " + escapeHtml(idB.split("|").pop()) + "</strong></span> | " +
-              "<span class='mono-inline'>Matches: " + detail.matches + "aa | Global: " + detail.global_identity.toFixed(2) + "% | Coverage: " + detail.coverage_identity.toFixed(2) + "% | Overlap: " + detail.overlap_identity.toFixed(2) + "% | Term Gaps: " + detail.terminal_gaps + "</span>";
+              "<span class=\"mono-inline\" style=\"color:var(--text-primary);\"><strong>" + escapeHtml(String(idA).split("|").pop()) + " &lt;-&gt; " + escapeHtml(String(idB).split("|").pop()) + "</strong></span> | " +
+              "<span class=\"mono-inline\">Matches: " + safeNum(detail.matches, 0) + "aa | Global: " + safeNum(detail.global_identity, 0).toFixed(2) + "% | Coverage: " + safeNum(detail.coverage_identity, 0).toFixed(2) + "% | Overlap: " + safeNum(detail.overlap_identity, 0).toFixed(2) + "% | Term Gaps: " + safeNum(detail.terminal_gaps, 0) + "</span>";
           } else {
-            tooltipEl.innerHTML = "<span class='mono-inline'>" + escapeHtml(idA) + " vs " + escapeHtml(idB) + ": " + matrix[r][c].toFixed(2) + "%</span>";
+            tooltipEl.innerHTML = "<span class=\"mono-inline\">" + escapeHtml(idA) + " vs " + escapeHtml(idB) + ": " + valRC.toFixed(2) + "%</span>";
           }
         }
       });
-      cell.addEventListener("click", function() {
-        const r = parseInt(cell.dataset.row, 10);
-        toggleSequenceHighlight(ids[r]);
+      tile.addEventListener("click", function(ev) {
+        ev.stopPropagation();
+        const r = parseInt(tile.getAttribute("data-row"), 10);
+        if (ids[r]) toggleSequenceHighlight(ids[r]);
       });
+    });
+  }
+
+  function initPimControls() {
+    const svg = document.getElementById("pim-heatmap-svg");
+    const zoomInBtn = document.getElementById("pim-zoom-in-btn");
+    const zoomOutBtn = document.getElementById("pim-zoom-out-btn");
+    const zoomFitBtn = document.getElementById("pim-zoom-fit-btn");
+    if (!svg) return;
+
+    function setPimZoom(nextZoom) {
+      UIState.pim.zoom = Math.max(0.6, Math.min(3.5, nextZoom));
+      renderPimMatrix(UIState.pimMetric);
+    }
+
+    let dragging = false;
+    let sx = 0;
+    let sy = 0;
+    svg.addEventListener("mousedown", function(e) {
+      dragging = true;
+      sx = e.clientX;
+      sy = e.clientY;
+    });
+    window.addEventListener("mousemove", function(e) {
+      if (!dragging) return;
+      UIState.pim.panX += (e.clientX - sx);
+      UIState.pim.panY += (e.clientY - sy);
+      sx = e.clientX;
+      sy = e.clientY;
+      renderPimMatrix(UIState.pimMetric);
+    });
+    window.addEventListener("mouseup", function() {
+      dragging = false;
+    });
+    svg.addEventListener("wheel", function(e) {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.12 : 0.88;
+      setPimZoom(UIState.pim.zoom * factor);
+    }, { passive: false });
+
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { setPimZoom(UIState.pim.zoom * 1.2); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { setPimZoom(UIState.pim.zoom / 1.2); });
+    if (zoomFitBtn) zoomFitBtn.addEventListener("click", function() {
+      UIState.pim.zoom = 1.0;
+      UIState.pim.panX = 0;
+      UIState.pim.panY = 0;
+      renderPimMatrix(UIState.pimMetric);
     });
   }
 
@@ -2146,7 +3152,7 @@ def _build_dashboard_js() -> str:
     if (!gridEl) return;
     const mapped = (MSA.features && MSA.features.mapped_features) || [];
     if (mapped.length === 0) {
-      gridEl.innerHTML = "<div class='feature-cell' style='cursor:default;color:var(--text-secondary);'>No pre-configured functional coordinates loaded. Enter a 1-based unaligned residue position above to project it onto the MSA.</div>";
+      gridEl.innerHTML = "<div class=\"feature-cell\" style=\"cursor:default;color:var(--text-secondary);\">No pre-configured functional coordinates loaded. Enter a 1-based unaligned residue position above to project it onto the MSA.</div>";
       return;
     }
     gridEl.innerHTML = "";
@@ -2154,59 +3160,124 @@ def _build_dashboard_js() -> str:
       const cell = document.createElement("div");
       cell.className = "feature-cell";
       if (feat.status === "mapped") {
+        const consVal = safeNum(feat.column_conservation, 0);
         const stateStr = (feat.conservation_state || "mapped").toUpperCase();
         let stateCls = "state-nominal";
         if (feat.is_invariant) stateCls = "state-validated";
-        else if (feat.column_conservation < 0.45) stateCls = "state-critical";
-        else if (feat.column_conservation < 0.75) stateCls = "state-warning";
+        else if (consVal < 0.45) stateCls = "state-critical";
+        else if (consVal < 0.75) stateCls = "state-warning";
 
         const resList = Object.entries(feat.residues_across_msa || {}).map(function(kv) {
           return kv[0].split("|").pop() + ":" + kv[1];
         }).join("  ");
         cell.innerHTML =
-          "<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>" +
-            "<strong style='color:var(--text-primary);'>" + escapeHtml(feat.name) + "</strong>" +
-            "<span class='state-token " + stateCls + "'>" + escapeHtml(stateStr) + "</span>" +
+          "<div style=\"display:flex;justify-content:space-between;align-items:center;gap:8px;\">" +
+            "<strong style=\"color:var(--text-primary);\">" + escapeHtml(feat.name) + "</strong>" +
+            "<span class=\"state-token " + stateCls + "\">" + escapeHtml(stateStr) + "</span>" +
           "</div>" +
-          "<div class='mono-inline' style='font-size:0.77rem;margin-top:6px;color:var(--text-secondary);'>" +
-            "Unaligned Pos <strong style='color:var(--text-primary);'>" + feat.unaligned_position + " (" + escapeHtml(feat.reference_aa) + ")</strong> -&gt; " +
-            "Aligned Col <strong style='color:var(--text-primary);'>" + feat.alignment_column_position + "</strong> (" + (feat.column_conservation * 100).toFixed(1) + "%)" +
+          "<div class=\"mono-inline\" style=\"font-size:0.77rem;margin-top:6px;color:var(--text-secondary);\">" +
+            "Unaligned Pos <strong style=\"color:var(--text-primary);\">" + escapeHtml(feat.unaligned_position) + " (" + escapeHtml(feat.reference_aa) + ")</strong> -&gt; " +
+            "Aligned Col <strong style=\"color:var(--text-primary);\">" + safeNum(feat.alignment_column_position, 0) + "</strong> (" + (consVal * 100).toFixed(1) + "%)" +
           "</div>" +
-          "<div class='mono-inline' style='font-size:0.73rem;margin-top:6px;color:var(--text-secondary);'>" + escapeHtml(resList) + "</div>";
+          "<div class=\"mono-inline\" style=\"font-size:0.73rem;margin-top:6px;color:var(--text-secondary);\">" + escapeHtml(resList) + "</div>";
         cell.addEventListener("click", function() {
           inspectColumn(feat.alignment_column_index, true);
         });
       } else {
         cell.innerHTML =
-          "<div style='display:flex;justify-content:space-between;align-items:center;'>" +
-            "<strong style='color:var(--text-primary);'>" + escapeHtml(feat.name) + "</strong>" +
-            "<span class='state-token state-critical'>UNMAPPED</span>" +
+          "<div style=\"display:flex;justify-content:space-between;align-items:center;\">" +
+            "<strong style=\"color:var(--text-primary);\">" + escapeHtml(feat.name) + "</strong>" +
+            "<span class=\"state-token state-critical\">UNMAPPED</span>" +
           "</div>" +
-          "<div class='mono-inline' style='font-size:0.76rem;color:var(--viz-rose);margin-top:6px;'>" + escapeHtml(feat.error || "Position exceeds sequence bounds") + "</div>";
+          "<div class=\"mono-inline\" style=\"font-size:0.76rem;color:var(--viz-rose);margin-top:6px;\">" + escapeHtml(feat.error || "Position exceeds sequence bounds") + "</div>";
       }
       gridEl.appendChild(cell);
     });
   }
 
-  // 7. 3D Structural Data Diagram (Deterministic Software Perspective Projection)
+  // 7. 3D Structural Data Diagram (Shaded SVG 3D + Optional WebGL Backdrop, Orbit/Pan/Zoom)
   function init3DStructuralDiagram() {
     const svgViewport = document.getElementById("homology-3d-viewport");
-    const rendererBadge = document.getElementById("renderer-3d-mode-label");
+    const stageEl = document.getElementById("homology-3d-stage");
+    const glCanvas = document.getElementById("homology-3d-canvas");
+    const tooltipEl = document.getElementById("homology-3d-tooltip");
+    const zoomHud = document.getElementById("zoom-3d-hud");
+    const rendererBtn = document.getElementById("renderer-3d-mode-label");
     if (!svgViewport) return;
 
     const modeSelect = document.getElementById("view-3d-mode-select");
     const threshSlider = document.getElementById("edge-threshold-slider");
     const threshLabel = document.getElementById("edge-threshold-val");
+    const orbitBtn = document.getElementById("drag-3d-orbit-btn");
+    const panBtn = document.getElementById("drag-3d-pan-btn");
+    const zoomOutBtn = document.getElementById("zoom-3d-out-btn");
+    const zoomInBtn = document.getElementById("zoom-3d-in-btn");
     const autoRotBtn = document.getElementById("toggle-autorotate-btn");
     const resetViewBtn = document.getElementById("reset-3d-view-btn");
 
-    if (rendererBadge) {
-      rendererBadge.textContent = "SVG Software Projection";
+    const W = 640;
+    const H = 440;
+    let glCtx = null;
+    if (glCanvas && typeof glCanvas.getContext === "function") {
+      try {
+        glCtx = glCanvas.getContext("webgl") || glCanvas.getContext("experimental-webgl");
+      } catch (e) {
+        glCtx = null;
+      }
     }
+    UIState.cam3D.webglReady = Boolean(glCtx);
+    UIState.cam3D.renderer = glCtx ? "webgl" : "svg";
+
+    function updateRendererButton() {
+      if (!rendererBtn) return;
+      if (UIState.cam3D.renderer === "webgl" && UIState.cam3D.webglReady) {
+        rendererBtn.textContent = "WebGL 3D";
+        if (glCanvas) glCanvas.style.display = "block";
+      } else {
+        rendererBtn.textContent = "Shaded SVG 3D";
+        if (glCanvas) glCanvas.style.display = "none";
+      }
+    }
+
+    function updateDragModeButtons() {
+      const isOrbit = UIState.cam3D.dragMode === "orbit";
+      if (orbitBtn) {
+        orbitBtn.classList.toggle("active", isOrbit);
+        orbitBtn.setAttribute("aria-pressed", isOrbit ? "true" : "false");
+      }
+      if (panBtn) {
+        panBtn.classList.toggle("active", !isOrbit);
+        panBtn.setAttribute("aria-pressed", !isOrbit ? "true" : "false");
+      }
+    }
+
+    function update3DHud() {
+      if (zoomHud) {
+        zoomHud.textContent = Math.round(UIState.cam3D.zoom * 100) + "% · " + zoomLodLabel(UIState.cam3D.zoom);
+      }
+    }
+
+    function renderWebGLBackdrop(tokens) {
+      if (!glCtx || !glCanvas || UIState.cam3D.renderer !== "webgl") return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cw = Math.max(1, Math.round((glCanvas.clientWidth || W) * dpr));
+      const ch = Math.max(1, Math.round((glCanvas.clientHeight || H) * dpr));
+      if (glCanvas.width !== cw || glCanvas.height !== ch) {
+        glCanvas.width = cw;
+        glCanvas.height = ch;
+      }
+      glCtx.viewport(0, 0, cw, ch);
+      const bg = hexToRgb(tokens.bgSurface);
+      glCtx.clearColor(bg.r / 255.0, bg.g / 255.0, bg.b / 255.0, 1.0);
+      glCtx.clear(glCtx.COLOR_BUFFER_BIT);
+    }
+
+    updateRendererButton();
+    updateDragModeButtons();
 
     let animFrameId = null;
 
-    function project3D(x, y, z, width, height) {
+    function project3D(x, y, z) {
       const cosY = Math.cos(UIState.cam3D.rotY);
       const sinY = Math.sin(UIState.cam3D.rotY);
       const x1 = x * cosY - z * sinY;
@@ -2217,23 +3288,102 @@ def _build_dashboard_js() -> str:
       const y2 = y * cosX - z1 * sinX;
       const z2 = z1 * cosX + y * sinX;
 
-      const fov = 420.0 * UIState.cam3D.zoom;
-      const scale = fov / Math.max(80.0, 420.0 + z2);
+      const fov = 440.0 * UIState.cam3D.zoom;
+      const scale = fov / Math.max(90.0, 480.0 + z2);
       return {
-        sx: width / 2.0 + x1 * scale,
-        sy: height / 2.0 + y2 * scale,
+        sx: W / 2.0 + UIState.cam3D.panX + x1 * scale,
+        sy: H / 2.0 + UIState.cam3D.panY + y2 * scale,
         z: z2,
         scale: scale
       };
     }
 
+    function build3DGlyphSvg(nd, gradId, tokens) {
+      const sx = nd.sx;
+      const sy = nd.sy;
+      const r = nd.sr;
+      const hexC = sanitizeColor(nd.color, SEMANTIC_COLORS.teal);
+      const sev = sanitizeSeverity(nd.severity);
+      const lightC = interpolateHex(hexC, "#FFFFFF", 0.48);
+      const brightC = interpolateHex(hexC, "#FFFFFF", 0.24);
+      const deepC = interpolateHex(hexC, "#0D0E11", 0.26);
+      const shadowC = interpolateHex(hexC, "#0D0E11", 0.48);
+      const isSel = (UIState.highlightSeqId === nd.id);
+      const strokeEdge = isSel ? SEMANTIC_COLORS.amber : tokens.bgSurface;
+      const out = ['<g class="node-3d-glyph" data-seq-id="' + escapeHtml(nd.id) + '" data-severity="' + sev + '">'];
+
+      if (isSel) {
+        out.push('<circle class="node-reticle-spin" cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="' + (r + 9).toFixed(1) + '" fill="none" stroke="' + SEMANTIC_COLORS.amber + '" stroke-width="1.6" stroke-dasharray="5 3" />');
+      }
+
+      const comp = nd.composition_pct || {};
+      const compItems = [
+        [safeNum(comp.hydrophobic, 0), SEMANTIC_COLORS.teal],
+        [safeNum(comp.polar, 0), SEMANTIC_COLORS.emerald],
+        [safeNum(comp.basic, 0), SEMANTIC_COLORS.indigo],
+        [safeNum(comp.acidic, 0), SEMANTIC_COLORS.rose],
+        [safeNum(comp.special, 0), SEMANTIC_COLORS.amber]
+      ];
+      const compTot = compItems.reduce(function(acc, it) { return acc + it[0]; }, 0);
+      if (compTot > 0) {
+        const ringR = r + 4.8;
+        let ang = -Math.PI / 2.0;
+        const gap = 0.06;
+        compItems.forEach(function(it) {
+          const span = (it[0] / compTot) * (2.0 * Math.PI);
+          if (span > gap * 1.4) {
+            out.push('<path d="' + svgArcPath(sx, sy, ringR, ang + gap * 0.5, ang + span - gap * 0.5) + '" fill="none" stroke="' + it[1] + '" stroke-width="2.0" stroke-opacity="0.78" stroke-linecap="round" />');
+          }
+          ang += span;
+        });
+      }
+
+      if (sev === "validated") {
+        const rxO = r * 1.52;
+        const ryO = r * 0.50;
+        out.push('<ellipse cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" rx="' + rxO.toFixed(1) + '" ry="' + ryO.toFixed(1) + '" fill="none" stroke="' + hexC + '" stroke-width="1.5" stroke-opacity="0.58" transform="rotate(-18 ' + sx.toFixed(1) + ' ' + sy.toFixed(1) + ')" />');
+        const top = [sx, sy - r * 1.12];
+        const bot = [sx, sy + r * 1.12];
+        const lft = [sx - r * 0.96, sy];
+        const rgt = [sx + r * 0.96, sy];
+        const mid = [sx - r * 0.14, sy - r * 0.08];
+        [[[top, lft, mid], lightC], [[top, mid, rgt], brightC], [[lft, bot, mid], hexC], [[mid, bot, rgt], deepC]].forEach(function(f) {
+          const pts = f[0].map(function(p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ");
+          out.push('<polygon points="' + pts + '" fill="' + f[1] + '" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "1.4" : "0.9") + '" stroke-linejoin="round" />');
+        });
+      } else if (sev === "comparison") {
+        const pts = [
+          [sx, sy - r * 1.1], [sx + r * 0.94, sy - r * 0.25], [sx + r * 0.94, sy + r * 0.25],
+          [sx, sy + r * 1.1], [sx - r * 0.94, sy + r * 0.25], [sx - r * 0.94, sy - r * 0.25]
+        ].map(function(p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ");
+        out.push('<polygon points="' + pts + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.2" : "1.4") + '" stroke-linejoin="round" />');
+      } else if (sev === "warning") {
+        const pts = [
+          [sx, sy - r * 1.1], [sx + r * 1.04, sy], [sx, sy + r * 1.1], [sx - r * 1.04, sy]
+        ].map(function(p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ");
+        out.push('<polygon points="' + pts + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.2" : "1.4") + '" stroke-linejoin="round" />');
+      } else if (sev === "critical") {
+        const sPts = [];
+        for (let k = 0; k < 12; k++) {
+          const a = -Math.PI / 2.0 + (k * Math.PI / 6.0);
+          const rad = (k % 2 === 0) ? (r * 1.14) : (r * 0.60);
+          sPts.push((sx + Math.cos(a) * rad).toFixed(1) + "," + (sy + Math.sin(a) * rad).toFixed(1));
+        }
+        out.push('<polygon points="' + sPts.join(" ") + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.2" : "1.3") + '" stroke-linejoin="round" />');
+      } else {
+        out.push('<circle cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.4" : "1.5") + '" />');
+        out.push('<path d="M ' + (sx - r * 0.88).toFixed(1) + ' ' + (sy + r * 0.14).toFixed(1) + ' Q ' + sx.toFixed(1) + ' ' + (sy - r * 0.54).toFixed(1) + ' ' + (sx + r * 0.88).toFixed(1) + ' ' + (sy - r * 0.12).toFixed(1) + '" fill="none" stroke="' + lightC + '" stroke-width="' + Math.max(1.8, r * 0.2).toFixed(1) + '" stroke-opacity="0.72" stroke-linecap="round" />');
+      }
+      out.push("</g>");
+      return out.join("");
+    }
+
     let projectedNodesCache = [];
 
     function renderFrame() {
-      const w = 640;
-      const h = 380;
       const tokens = getThemeTokens();
-      svgViewport.setAttribute("viewBox", "0 0 " + w + " " + h);
+      renderWebGLBackdrop(tokens);
+      svgViewport.setAttribute("viewBox", "0 0 " + W + " " + H);
 
       const svgEls = [];
       const nodes = MSA.nodes_3d || [];
@@ -2241,76 +3391,128 @@ def _build_dashboard_js() -> str:
 
       if (UIState.cam3D.mode === "network") {
         const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
+        const uniqueColors = [];
+        const gradMap = {};
+        nodes.forEach(function(nd) {
+          const c = sanitizeColor(nd.color, SEMANTIC_COLORS.teal);
+          if (!gradMap[c]) {
+            gradMap[c] = "dyn3dSphere" + uniqueColors.length;
+            uniqueColors.push(c);
+          }
+        });
+        const defs = ["<defs>"];
+        uniqueColors.forEach(function(hexC, idx) {
+          defs.push(
+            '<radialGradient id="dyn3dSphere' + idx + '" cx="32%" cy="28%" r="72%">' +
+              '<stop offset="0%" stop-color="' + interpolateHex(hexC, "#FFFFFF", 0.56) + '" />' +
+              '<stop offset="48%" stop-color="' + hexC + '" />' +
+              '<stop offset="100%" stop-color="' + interpolateHex(hexC, "#0D0E11", 0.40) + '" />' +
+            '</radialGradient>'
+          );
+        });
+
+        const floorY = nodes.reduce(function(m, nd) { return Math.max(m, safeNum(nd.y, 0)); }, 80.0) + 46.0;
         projectedNodesCache = nodes.map(function(nd) {
-          const p = project3D(nd.x, nd.y, nd.z, w, h);
+          const p = project3D(safeNum(nd.x, 0), safeNum(nd.y, 0), safeNum(nd.z, 0));
+          const fp = project3D(safeNum(nd.x, 0), floorY, safeNum(nd.z, 0));
           return {
             id: nd.id,
             label: nd.label,
-            length: nd.length,
-            color: nd.color,
+            length: safeNum(nd.length, 0),
+            color: sanitizeColor(nd.color, SEMANTIC_COLORS.teal),
+            category: nd.category || "NOMINAL",
+            severity: sanitizeSeverity(nd.severity),
+            gravy_hydropathy: safeNum(nd.gravy_hydropathy, 0),
+            max_pairwise_identity: safeNum(nd.max_pairwise_identity, 0),
+            composition_pct: nd.composition_pct || {},
             sx: p.sx,
             sy: p.sy,
+            fx: fp.sx,
+            fy: fp.sy,
             depth: p.z,
-            sr: Math.max(8, Math.round(12.5 * p.scale))
+            sr: Math.max(9.5, Math.min(26, Math.round(14.5 * p.scale)))
           };
         });
 
+        const edgeParts = [];
+        const badgeParts = [];
         for (let i = 0; i < n; i++) {
           for (let j = i + 1; j < n; j++) {
-            const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 0;
+            const ident = (mat[i] && typeof mat[i][j] === "number" && Number.isFinite(mat[i][j])) ? mat[i][j] : 0;
             if (ident < UIState.cam3D.edgeThreshold) continue;
-            const alpha = Math.min(0.78, Math.max(0.22, ident / 95.0));
-            const edgeColor = projectedNodesCache[j].color;
-            const strokeW = Math.max(1.1, ident / 24.0).toFixed(2);
-
-            svgEls.push(
-              '<line x1="' + projectedNodesCache[i].sx.toFixed(1) + '" y1="' + projectedNodesCache[i].sy.toFixed(1) +
-              '" x2="' + projectedNodesCache[j].sx.toFixed(1) + '" y2="' + projectedNodesCache[j].sy.toFixed(1) +
-              '" stroke="' + hexToRgbaStr(edgeColor, alpha) + '" stroke-width="' + strokeW + '" />'
+            const pI = projectedNodesCache[i];
+            const pJ = projectedNodesCache[j];
+            const egid = "dyn3dEdge_" + i + "_" + j;
+            defs.push(
+              '<linearGradient id="' + egid + '" gradientUnits="userSpaceOnUse" x1="' + pI.sx.toFixed(1) + '" y1="' + pI.sy.toFixed(1) + '" x2="' + pJ.sx.toFixed(1) + '" y2="' + pJ.sy.toFixed(1) + '">' +
+                '<stop offset="0%" stop-color="' + pI.color + '" />' +
+                '<stop offset="100%" stop-color="' + pJ.color + '" />' +
+              '</linearGradient>'
             );
-
-            const mx = (projectedNodesCache[i].sx + projectedNodesCache[j].sx) / 2.0;
-            const my = (projectedNodesCache[i].sy + projectedNodesCache[j].sy) / 2.0;
-            svgEls.push(
-              '<text x="' + (mx + 4).toFixed(1) + '" y="' + (my - 3).toFixed(1) +
-              '" fill="' + tokens.textSecondary + '" font-size="10" font-family="IBM Plex Mono, monospace">' +
-              ident.toFixed(1) + '%</text>'
-            );
+            const alpha = Math.min(0.84, Math.max(0.28, ident / 86.0));
+            const sw = Math.max(1.4, Math.min(4.4, 1.1 + ident / 20.0)).toFixed(2);
+            const mx = (pI.sx + pJ.sx) * 0.5;
+            const my = (pI.sy + pJ.sy) * 0.5 - 12.0;
+            const dCurve = "M " + pI.sx.toFixed(1) + " " + pI.sy.toFixed(1) + " Q " + mx.toFixed(1) + " " + my.toFixed(1) + " " + pJ.sx.toFixed(1) + " " + pJ.sy.toFixed(1);
+            edgeParts.push('<path class="edge-3d-ribbon" d="' + dCurve + '" fill="none" stroke="url(#' + egid + ')" stroke-opacity="' + alpha.toFixed(2) + '" stroke-width="' + sw + '" stroke-linecap="round" />');
+            if (UIState.cam3D.zoom >= 0.78 && ident >= 22.0) {
+              const bx = 0.25 * pI.sx + 0.50 * mx + 0.25 * pJ.sx;
+              const by = 0.25 * pI.sy + 0.50 * my + 0.25 * pJ.sy;
+              badgeParts.push(
+                '<g class="edge-3d-badge"><rect x="' + (bx - 20).toFixed(1) + '" y="' + (by - 8).toFixed(1) + '" width="40" height="16" rx="8" fill="' + tokens.bgSurface + '" fill-opacity="0.90" stroke="' + tokens.border + '" stroke-width="0.8" />' +
+                '<text x="' + bx.toFixed(1) + '" y="' + (by + 3).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textPrimary + '" font-size="9.5" font-weight="600" font-family="IBM Plex Mono, monospace">' + ident.toFixed(1) + '%</text></g>'
+              );
+            }
           }
         }
+        defs.push("</defs>");
+        svgEls.push(defs.join(""));
+
+        // Perspective polar floor ring
+        const ringPts = [];
+        for (let k = 0; k < 36; k++) {
+          const ang = (2.0 * Math.PI * k) / 36.0;
+          const rp = project3D(Math.cos(ang) * 150.0, floorY, Math.sin(ang) * 150.0);
+          ringPts.push(rp.sx.toFixed(1) + "," + rp.sy.toFixed(1));
+        }
+        svgEls.push('<polygon points="' + ringPts.join(" ") + '" fill="none" stroke="' + tokens.border + '" stroke-width="1" stroke-dasharray="4 4" stroke-opacity="0.65" />');
+        projectedNodesCache.forEach(function(nd) {
+          svgEls.push('<line x1="' + nd.sx.toFixed(1) + '" y1="' + (nd.sy + nd.sr + 3).toFixed(1) + '" x2="' + nd.fx.toFixed(1) + '" y2="' + nd.fy.toFixed(1) + '" stroke="' + tokens.border + '" stroke-width="0.9" stroke-dasharray="2 3" stroke-opacity="0.55" />');
+          svgEls.push('<ellipse cx="' + nd.fx.toFixed(1) + '" cy="' + nd.fy.toFixed(1) + '" rx="' + Math.max(7, nd.sr * 0.9).toFixed(1) + '" ry="' + Math.max(2.8, nd.sr * 0.32).toFixed(1) + '" fill="' + nd.color + '" fill-opacity="0.16" />');
+        });
+
+        svgEls.push(edgeParts.join(""));
+        svgEls.push(badgeParts.join(""));
 
         const sorted = projectedNodesCache.slice().sort(function(a, b) { return b.depth - a.depth; });
         sorted.forEach(function(nd) {
+          svgEls.push(build3DGlyphSvg(nd, gradMap[nd.color] || "dyn3dSphere0", tokens));
           const isSelected = (UIState.highlightSeqId === nd.id);
-          const strokeHex = isSelected ? SEMANTIC_COLORS.amber : tokens.bgSurface;
-          const strokeW = isSelected ? "3" : "2";
-          const fontW = isSelected ? "600" : "500";
-          svgEls.push(
-            '<circle cx="' + nd.sx.toFixed(1) + '" cy="' + nd.sy.toFixed(1) +
-            '" r="' + nd.sr + '" fill="' + nd.color + '" stroke="' + strokeHex +
-            '" stroke-width="' + strokeW + '" />'
-          );
-          svgEls.push(
-            '<text x="' + (nd.sx + nd.sr + 6).toFixed(1) + '" y="' + (nd.sy + 4).toFixed(1) +
-            '" fill="' + tokens.textPrimary + '" font-size="11.5" font-weight="' + fontW + '" font-family="IBM Plex Mono, monospace">' +
-            escapeHtml(nd.label) + ' (' + nd.length + 'aa)</text>'
-          );
+          if (UIState.cam3D.zoom >= 0.72 || isSelected) {
+            const labelTxt = UIState.cam3D.zoom > 1.35 ? (nd.label + " (" + nd.length + "aa)") : nd.label;
+            const pillW = Math.max(58, labelTxt.length * 6.5 + 16);
+            const lx = nd.sx + nd.sr + 8;
+            const ly = nd.sy - 10;
+            svgEls.push(
+              '<rect x="' + lx.toFixed(1) + '" y="' + ly.toFixed(1) + '" width="' + pillW.toFixed(1) + '" height="20" rx="5" fill="' + tokens.bgSurface + '" fill-opacity="0.92" stroke="' + (isSelected ? SEMANTIC_COLORS.amber : tokens.border) + '" stroke-width="1" />' +
+              '<text x="' + (lx + 8).toFixed(1) + '" y="' + (ly + 13.5).toFixed(1) + '" fill="' + tokens.textPrimary + '" font-size="10.5" font-weight="' + (isSelected ? "700" : "500") + '" font-family="IBM Plex Mono, monospace">' + escapeHtml(labelTxt) + '</text>'
+            );
+          }
         });
       } else {
-        // 3D Conservation Landscape Coordinate Plot (gridlines on coordinate axes)
         projectedNodesCache = [];
         const cols = MSA.columns || [];
         const seqs = MSA.sequences || [];
         const stateMap = getNodeStateMap();
 
         [-150, -75, 0, 75, 150].forEach(function(gx) {
-          const a = project3D(gx, 70, -90, w, h);
-          const b = project3D(gx, 70, 90, w, h);
+          const a = project3D(gx, 70, -90);
+          const b = project3D(gx, 70, 90);
           svgEls.push('<line x1="' + a.sx.toFixed(1) + '" y1="' + a.sy.toFixed(1) + '" x2="' + b.sx.toFixed(1) + '" y2="' + b.sy.toFixed(1) + '" stroke="' + tokens.border + '" stroke-width="1" />');
         });
         [-90, -45, 0, 45, 90].forEach(function(gz) {
-          const a = project3D(-160, 70, gz, w, h);
-          const b = project3D(160, 70, gz, w, h);
+          const a = project3D(-160, 70, gz);
+          const b = project3D(160, 70, gz);
           svgEls.push('<line x1="' + a.sx.toFixed(1) + '" y1="' + a.sy.toFixed(1) + '" x2="' + b.sx.toFixed(1) + '" y2="' + b.sy.toFixed(1) + '" stroke="' + tokens.border + '" stroke-width="1" />');
         });
 
@@ -2323,18 +3525,32 @@ def _build_dashboard_js() -> str:
           for (let cIdx = 0; cIdx < cols.length; cIdx += step) {
             const col = cols[cIdx];
             const xCoord = ((cIdx / Math.max(1, cols.length - 1)) - 0.5) * 310.0;
-            const yCoord = (0.5 - col.conservation_score) * 140.0;
-            const pt = project3D(xCoord, yCoord, zOffset, w, h);
+            const yCoord = (0.5 - safeNum(col.conservation_score, 0)) * 140.0;
+            const pt = project3D(xCoord, yCoord, zOffset);
             pts.push(pt.sx.toFixed(1) + "," + pt.sy.toFixed(1));
           }
           const strokeW = (UIState.highlightSeqId === seqId) ? "2.8" : "1.75";
           svgEls.push(
-            '<polyline fill="none" stroke="' + st.color + '" stroke-width="' + strokeW + '" points="' + pts.join(" ") + '" />'
+            '<polyline fill="none" stroke="' + sanitizeColor(st.color) + '" stroke-width="' + strokeW + '" points="' + pts.join(" ") + '" />'
           );
         }
       }
 
       svgViewport.innerHTML = svgEls.join("");
+      update3DHud();
+    }
+
+    function hitTest3DNode(clientX, clientY) {
+      const rect = svgViewport.getBoundingClientRect();
+      const mx = ((clientX - rect.left) / Math.max(1, rect.width)) * W;
+      const my = ((clientY - rect.top) / Math.max(1, rect.height)) * H;
+      for (let i = 0; i < projectedNodesCache.length; i++) {
+        const nd = projectedNodesCache[i];
+        const dx = mx - nd.sx;
+        const dy = my - nd.sy;
+        if (Math.sqrt(dx * dx + dy * dy) <= nd.sr + 8) return nd;
+      }
+      return null;
     }
 
     function tickAutoOrbit() {
@@ -2354,10 +3570,14 @@ def _build_dashboard_js() -> str:
     let lastX = 0;
     let lastY = 0;
     let dragMoved = false;
+    let activeDragMode = "orbit";
+
+    svgViewport.addEventListener("contextmenu", function(e) { e.preventDefault(); });
 
     svgViewport.addEventListener("mousedown", function(e) {
       UIState.cam3D.isDragging = true;
       dragMoved = false;
+      activeDragMode = (UIState.cam3D.dragMode === "pan" || e.shiftKey || e.button === 2) ? "pan" : "orbit";
       lastX = e.clientX;
       lastY = e.clientY;
     });
@@ -2369,8 +3589,13 @@ def _build_dashboard_js() -> str:
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragMoved = true;
       lastX = e.clientX;
       lastY = e.clientY;
-      UIState.cam3D.rotY += dx * 0.008;
-      UIState.cam3D.rotX = Math.max(-1.35, Math.min(1.35, UIState.cam3D.rotX + dy * 0.008));
+      if (activeDragMode === "pan") {
+        UIState.cam3D.panX += dx;
+        UIState.cam3D.panY += dy;
+      } else {
+        UIState.cam3D.rotY += dx * 0.008;
+        UIState.cam3D.rotX = Math.max(-1.35, Math.min(1.35, UIState.cam3D.rotX + dy * 0.008));
+      }
       renderFrame();
     });
 
@@ -2378,27 +3603,43 @@ def _build_dashboard_js() -> str:
       UIState.cam3D.isDragging = false;
     });
 
+    svgViewport.addEventListener("mousemove", function(e) {
+      if (!tooltipEl || !stageEl || UIState.cam3D.isDragging || UIState.cam3D.mode !== "network") {
+        if (tooltipEl) tooltipEl.classList.add("hidden");
+        return;
+      }
+      const hit = hitTest3DNode(e.clientX, e.clientY);
+      if (!hit) {
+        tooltipEl.classList.add("hidden");
+        return;
+      }
+      tooltipEl.innerHTML =
+        "<div class=\"tt-head\"><span>" + escapeHtml(hit.label) + "</span><span>" + escapeHtml(hit.category) + "</span></div>" +
+        "<div class=\"tt-row\"><span>ID</span><strong>" + escapeHtml(hit.id) + "</strong></div>" +
+        "<div class=\"tt-row\"><span>Length / GRAVY</span><strong>" + hit.length + "aa / " + hit.gravy_hydropathy.toFixed(2) + "</strong></div>" +
+        "<div class=\"tt-row\"><span>Max Identity</span><strong>" + hit.max_pairwise_identity.toFixed(1) + "%</strong></div>";
+      tooltipEl.classList.remove("hidden");
+      positionFloatingTooltip(tooltipEl, stageEl, e.clientX, e.clientY);
+    });
+
+    svgViewport.addEventListener("mouseleave", function() {
+      if (tooltipEl) tooltipEl.classList.add("hidden");
+    });
+
     svgViewport.addEventListener("click", function(e) {
       if (dragMoved || UIState.cam3D.mode !== "network") return;
-      const rect = svgViewport.getBoundingClientRect();
-      const mx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 640.0;
-      const my = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 380.0;
-      for (let i = 0; i < projectedNodesCache.length; i++) {
-        const nd = projectedNodesCache[i];
-        const dx = mx - nd.sx;
-        const dy = my - nd.sy;
-        if (Math.sqrt(dx * dx + dy * dy) <= nd.sr + 8) {
-          toggleSequenceHighlight(nd.id);
-          break;
-        }
-      }
+      const hit = hitTest3DNode(e.clientX, e.clientY);
+      if (hit) toggleSequenceHighlight(hit.id);
     });
+
+    function set3DZoom(nextZoom) {
+      UIState.cam3D.zoom = Math.max(0.55, Math.min(2.5, nextZoom));
+      renderFrame();
+    }
 
     svgViewport.addEventListener("wheel", function(e) {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.08 : 0.92;
-      UIState.cam3D.zoom = Math.max(0.55, Math.min(2.25, UIState.cam3D.zoom * factor));
-      renderFrame();
+      set3DZoom(UIState.cam3D.zoom * (e.deltaY < 0 ? 1.10 : 0.90));
     }, { passive: false });
 
     if (modeSelect) {
@@ -2414,6 +3655,31 @@ def _build_dashboard_js() -> str:
         renderFrame();
       });
     }
+    if (orbitBtn) {
+      orbitBtn.addEventListener("click", function() {
+        UIState.cam3D.dragMode = "orbit";
+        updateDragModeButtons();
+      });
+    }
+    if (panBtn) {
+      panBtn.addEventListener("click", function() {
+        UIState.cam3D.dragMode = "pan";
+        updateDragModeButtons();
+      });
+    }
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { set3DZoom(UIState.cam3D.zoom * 1.18); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { set3DZoom(UIState.cam3D.zoom / 1.18); });
+    if (rendererBtn) {
+      rendererBtn.addEventListener("click", function() {
+        if (UIState.cam3D.webglReady) {
+          UIState.cam3D.renderer = (UIState.cam3D.renderer === "webgl") ? "svg" : "webgl";
+        } else {
+          UIState.cam3D.renderer = "svg";
+        }
+        updateRendererButton();
+        renderFrame();
+      });
+    }
     if (autoRotBtn) {
       autoRotBtn.addEventListener("click", function() {
         UIState.cam3D.autoRotate = !UIState.cam3D.autoRotate;
@@ -2425,8 +3691,10 @@ def _build_dashboard_js() -> str:
     }
     if (resetViewBtn) {
       resetViewBtn.addEventListener("click", function() {
-        UIState.cam3D.rotX = 0.30;
-        UIState.cam3D.rotY = -0.46;
+        UIState.cam3D.rotX = 0.32;
+        UIState.cam3D.rotY = -0.44;
+        UIState.cam3D.panX = 0;
+        UIState.cam3D.panY = 0;
         UIState.cam3D.zoom = 1.0;
         renderFrame();
       });
@@ -2435,29 +3703,47 @@ def _build_dashboard_js() -> str:
     renderFrame();
   }
 
-  // 8. 2D Interactive Relationship Node Map (Deterministic Topology, Pan & Zoom)
+  // 8. 2D Interactive Relationship Node Map (Threshold Filter, Node Drag, Pan & Zoom)
   function init2DRelationshipNodeMap() {
     const svg = document.getElementById("relationship-node-map-svg");
+    const stageEl = document.getElementById("relationship-map-stage");
+    const tooltipEl = document.getElementById("relationship-map-tooltip");
+    const threshSlider = document.getElementById("map-2d-threshold-slider");
+    const threshVal = document.getElementById("map-2d-threshold-val");
+    const zoomInBtn = document.getElementById("zoom-2d-in-btn");
+    const zoomOutBtn = document.getElementById("zoom-2d-out-btn");
     const resetBtn = document.getElementById("reset-2d-map-btn");
+    const zoomHud = document.getElementById("zoom-2d-hud");
     if (!svg) return;
 
     const W = 540;
-    const H = 380;
+    const H = 440;
     let nodes2D = [];
+
+    function update2DHud() {
+      if (zoomHud) {
+        zoomHud.textContent = Math.round(UIState.map2D.zoom * 100) + "% · " + zoomLodLabel(UIState.map2D.zoom);
+      }
+    }
 
     function computeDeterministic2DLayout() {
       const states = MSA.node_states || [];
+      const profMap = {};
+      (MSA.input_profiles || []).forEach(function(p) { profMap[p.id] = p; });
       const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
       const n = states.length;
       nodes2D = states.map(function(st, i) {
         const angle = -Math.PI / 2 + (2.0 * Math.PI * i) / Math.max(1, n);
+        const prof = profMap[st.id] || {};
         return {
           id: st.id,
           label: st.short_name,
-          color: st.color,
-          category: st.category,
-          x: W / 2 + Math.cos(angle) * 116,
-          y: H / 2 + Math.sin(angle) * 106,
+          color: sanitizeColor(st.color, SEMANTIC_COLORS.teal),
+          category: st.category || "NOMINAL",
+          max_pairwise_identity: safeNum(st.max_pairwise_identity, 0),
+          composition_pct: prof.composition_pct || {},
+          x: W / 2 + Math.cos(angle) * 124,
+          y: H / 2 + Math.sin(angle) * 116,
           vx: 0,
           vy: 0
         };
@@ -2470,14 +3756,14 @@ def _build_dashboard_js() -> str:
             const dy = nodes2D[j].y - nodes2D[i].y;
             const dSq = dx * dx + dy * dy + 12.0;
             const d = Math.sqrt(dSq);
-            const rep = 3600.0 / dSq;
+            const rep = 3800.0 / dSq;
             nodes2D[i].vx -= (dx / d) * rep;
             nodes2D[i].vy -= (dy / d) * rep;
             nodes2D[j].vx += (dx / d) * rep;
             nodes2D[j].vy += (dy / d) * rep;
 
-            const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 18.0;
-            const target = Math.max(76.0, 210.0 - ident * 1.4);
+            const ident = (mat[i] && typeof mat[i][j] === "number" && Number.isFinite(mat[i][j])) ? mat[i][j] : 18.0;
+            const target = Math.max(78.0, 215.0 - ident * 1.4);
             const attr = (d - target) * 0.022;
             nodes2D[i].vx += (dx / d) * attr;
             nodes2D[i].vy += (dy / d) * attr;
@@ -2496,6 +3782,9 @@ def _build_dashboard_js() -> str:
 
     computeDeterministic2DLayout();
 
+    let draggedNode = null;
+    let nodeDragMoved = false;
+
     function drawMap() {
       const tokens = getThemeTokens();
       const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
@@ -2507,49 +3796,119 @@ def _build_dashboard_js() -> str:
       const cx = W / 2;
       const cy = H / 2;
 
-      const els = [
-        '<g transform="translate(' + (cx + tx).toFixed(1) + ',' + (cy + ty).toFixed(1) + ') scale(' + k.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')">'
-      ];
-
+      const defs = ["<defs>"];
+      const edgeEls = [];
       for (let i = 0; i < nodes2D.length; i++) {
         for (let j = i + 1; j < nodes2D.length; j++) {
-          const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 0;
-          if (ident < 14.0) continue;
-          const alpha = Math.min(0.76, Math.max(0.18, ident / 92.0));
-          const strokeRgba = hexToRgbaStr(nodes2D[j].color, alpha);
-          const sw = Math.max(1.1, ident / 25.0).toFixed(2);
-          els.push('<line x1="' + nodes2D[i].x.toFixed(1) + '" y1="' + nodes2D[i].y.toFixed(1) + '" x2="' + nodes2D[j].x.toFixed(1) + '" y2="' + nodes2D[j].y.toFixed(1) + '" stroke="' + strokeRgba + '" stroke-width="' + sw + '" />');
-          const mx = (nodes2D[i].x + nodes2D[j].x) / 2;
-          const my = (nodes2D[i].y + nodes2D[j].y) / 2;
-          els.push('<text x="' + mx.toFixed(1) + '" y="' + (my - 4).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-size="9.5" font-family="IBM Plex Mono, monospace">' + ident.toFixed(1) + '%</text>');
+          const ident = (mat[i] && typeof mat[i][j] === "number" && Number.isFinite(mat[i][j])) ? mat[i][j] : 0;
+          if (ident < UIState.map2D.edgeThreshold) continue;
+          const nA = nodes2D[i];
+          const nB = nodes2D[j];
+          const egid = "map2dEdge_" + i + "_" + j;
+          defs.push(
+            '<linearGradient id="' + egid + '" gradientUnits="userSpaceOnUse" x1="' + nA.x.toFixed(1) + '" y1="' + nA.y.toFixed(1) + '" x2="' + nB.x.toFixed(1) + '" y2="' + nB.y.toFixed(1) + '">' +
+              '<stop offset="0%" stop-color="' + nA.color + '" />' +
+              '<stop offset="100%" stop-color="' + nB.color + '" />' +
+            '</linearGradient>'
+          );
+          const alpha = Math.min(0.82, Math.max(0.20, ident / 90.0));
+          const sw = Math.max(1.2, ident / 24.0).toFixed(2);
+          const mx = (nA.x + nB.x) / 2;
+          const my = (nA.y + nB.y) / 2 - 10;
+          const dCurve = "M " + nA.x.toFixed(1) + " " + nA.y.toFixed(1) + " Q " + mx.toFixed(1) + " " + my.toFixed(1) + " " + nB.x.toFixed(1) + " " + nB.y.toFixed(1);
+          edgeEls.push('<path d="' + dCurve + '" fill="none" stroke="url(#' + egid + ')" stroke-opacity="' + alpha.toFixed(2) + '" stroke-width="' + sw + '" stroke-linecap="round" />');
+          const bx = 0.25 * nA.x + 0.50 * mx + 0.25 * nB.x;
+          const by = 0.25 * nA.y + 0.50 * my + 0.25 * nB.y;
+          edgeEls.push('<text x="' + bx.toFixed(1) + '" y="' + (by - 4).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-size="9.5" font-family="IBM Plex Mono, monospace">' + ident.toFixed(1) + '%</text>');
         }
       }
+      defs.push("</defs>");
 
-      nodes2D.forEach(function(nd) {
+      const els = [
+        defs.join(""),
+        '<g transform="translate(' + (cx + tx).toFixed(1) + ',' + (cy + ty).toFixed(1) + ') scale(' + k.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')">',
+        edgeEls.join("")
+      ];
+
+      nodes2D.forEach(function(nd, nIdx) {
         const isSel = (UIState.highlightSeqId === nd.id);
-        const r = isSel ? 13 : 10.5;
+        const r = isSel ? 13 : 11;
         const ring = isSel ? SEMANTIC_COLORS.amber : tokens.bgSurface;
+        const comp = nd.composition_pct || {};
+        const compItems = [
+          [safeNum(comp.hydrophobic, 0), SEMANTIC_COLORS.teal],
+          [safeNum(comp.polar, 0), SEMANTIC_COLORS.emerald],
+          [safeNum(comp.basic, 0), SEMANTIC_COLORS.indigo],
+          [safeNum(comp.acidic, 0), SEMANTIC_COLORS.rose],
+          [safeNum(comp.special, 0), SEMANTIC_COLORS.amber]
+        ];
+        const compTot = compItems.reduce(function(acc, it) { return acc + it[0]; }, 0);
+        let ringSvg = "";
+        if (compTot > 0) {
+          let ang = -Math.PI / 2;
+          compItems.forEach(function(it) {
+            const span = (it[0] / compTot) * (2.0 * Math.PI);
+            if (span > 0.1) {
+              ringSvg += '<path d="' + svgArcPath(nd.x, nd.y, r + 4, ang + 0.03, ang + span - 0.03) + '" fill="none" stroke="' + it[1] + '" stroke-width="2" stroke-opacity="0.80" stroke-linecap="round" />';
+            }
+            ang += span;
+          });
+        }
         els.push(
-          '<g class="rel-map-node" data-seq-id="' + escapeHtml(nd.id) + '" style="cursor:pointer;">' +
+          '<g class="rel-map-node" data-node-idx="' + nIdx + '" data-seq-id="' + escapeHtml(nd.id) + '" style="cursor:pointer;">' +
+            ringSvg +
             '<circle cx="' + nd.x.toFixed(1) + '" cy="' + nd.y.toFixed(1) + '" r="' + r + '" fill="' + nd.color + '" stroke="' + ring + '" stroke-width="' + (isSel ? 2.8 : 2) + '" />' +
-            '<text x="' + nd.x.toFixed(1) + '" y="' + (nd.y + r + 14).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textPrimary + '" font-size="11" font-weight="' + (isSel ? "600" : "500") + '" font-family="IBM Plex Mono, monospace">' + escapeHtml(nd.label) + '</text>' +
+            '<text x="' + nd.x.toFixed(1) + '" y="' + (nd.y + r + 16).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textPrimary + '" font-size="11" font-weight="' + (isSel ? "600" : "500") + '" font-family="IBM Plex Mono, monospace">' + escapeHtml(nd.label) + '</text>' +
           '</g>'
         );
       });
 
       els.push("</g>");
       svg.innerHTML = els.join("");
+      update2DHud();
 
       svg.querySelectorAll(".rel-map-node").forEach(function(g) {
+        g.addEventListener("mousedown", function(ev) {
+          ev.stopPropagation();
+          const idx = parseInt(g.getAttribute("data-node-idx"), 10);
+          draggedNode = nodes2D[idx] || null;
+          nodeDragMoved = false;
+          sx = ev.clientX;
+          sy = ev.clientY;
+        });
+        g.addEventListener("mouseenter", function(ev) {
+          if (!tooltipEl || !stageEl) return;
+          const idx = parseInt(g.getAttribute("data-node-idx"), 10);
+          const nd = nodes2D[idx];
+          if (!nd) return;
+          tooltipEl.innerHTML =
+            "<div class=\"tt-head\"><span>" + escapeHtml(nd.label) + "</span><span>" + escapeHtml(nd.category) + "</span></div>" +
+            "<div class=\"tt-row\"><span>ID</span><strong>" + escapeHtml(nd.id) + "</strong></div>" +
+            "<div class=\"tt-row\"><span>Max Identity</span><strong>" + nd.max_pairwise_identity.toFixed(1) + "%</strong></div>";
+          tooltipEl.classList.remove("hidden");
+          positionFloatingTooltip(tooltipEl, stageEl, ev.clientX, ev.clientY);
+        });
+        g.addEventListener("mousemove", function(ev) {
+          if (tooltipEl && stageEl && !tooltipEl.classList.contains("hidden")) {
+            positionFloatingTooltip(tooltipEl, stageEl, ev.clientX, ev.clientY);
+          }
+        });
+        g.addEventListener("mouseleave", function() {
+          if (tooltipEl) tooltipEl.classList.add("hidden");
+        });
         g.addEventListener("click", function(ev) {
           ev.stopPropagation();
+          if (nodeDragMoved) return;
           const id = g.getAttribute("data-seq-id");
           if (id) toggleSequenceHighlight(id);
         });
       });
     }
 
-    request2DMapRedraw = drawMap;
+    request2DMapRedraw = function(recompute) {
+      if (recompute) computeDeterministic2DLayout();
+      drawMap();
+    };
 
     let panning = false;
     let sx = 0;
@@ -2561,6 +3920,20 @@ def _build_dashboard_js() -> str:
       sy = e.clientY;
     });
     window.addEventListener("mousemove", function(e) {
+      if (draggedNode) {
+        const dx = e.clientX - sx;
+        const dy = e.clientY - sy;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) nodeDragMoved = true;
+        const rect = svg.getBoundingClientRect();
+        const scaleX = W / Math.max(1, rect.width) / UIState.map2D.zoom;
+        const scaleY = H / Math.max(1, rect.height) / UIState.map2D.zoom;
+        draggedNode.x += dx * scaleX;
+        draggedNode.y += dy * scaleY;
+        sx = e.clientX;
+        sy = e.clientY;
+        drawMap();
+        return;
+      }
       if (!panning) return;
       UIState.map2D.panX += (e.clientX - sx);
       UIState.map2D.panY += (e.clientY - sy);
@@ -2570,24 +3943,140 @@ def _build_dashboard_js() -> str:
     });
     window.addEventListener("mouseup", function() {
       panning = false;
+      draggedNode = null;
     });
+
+    function set2DZoom(nextZoom) {
+      UIState.map2D.zoom = Math.max(0.55, Math.min(2.8, nextZoom));
+      drawMap();
+    }
+
     svg.addEventListener("wheel", function(e) {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.08 : 0.92;
-      UIState.map2D.zoom = Math.max(0.6, Math.min(2.4, UIState.map2D.zoom * factor));
-      drawMap();
+      set2DZoom(UIState.map2D.zoom * (e.deltaY < 0 ? 1.10 : 0.90));
     }, { passive: false });
 
+    if (threshSlider) {
+      threshSlider.addEventListener("input", function(e) {
+        UIState.map2D.edgeThreshold = parseInt(e.target.value, 10);
+        if (threshVal) threshVal.textContent = UIState.map2D.edgeThreshold + "%";
+        drawMap();
+      });
+    }
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { set2DZoom(UIState.map2D.zoom * 1.18); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { set2DZoom(UIState.map2D.zoom / 1.18); });
     if (resetBtn) {
       resetBtn.addEventListener("click", function() {
         UIState.map2D.panX = 0;
         UIState.map2D.panY = 0;
         UIState.map2D.zoom = 1.0;
+        computeDeterministic2DLayout();
         drawMap();
       });
     }
 
     drawMap();
+  }
+
+  // 9. Phylogenetic Guide Tree Controller (Branch Style Toggle, Zoom & Pan)
+  function initPhylotreeController() {
+    const svg = document.getElementById("phylotree-svg");
+    const world = document.getElementById("phylotree-world");
+    const styleSelect = document.getElementById("tree-style-select");
+    const zoomInBtn = document.getElementById("tree-zoom-in-btn");
+    const zoomOutBtn = document.getElementById("tree-zoom-out-btn");
+    const zoomFitBtn = document.getElementById("tree-zoom-fit-btn");
+    const zoomHud = document.getElementById("tree-zoom-hud");
+    if (!svg || !world) return;
+
+    function applyTreeTransform() {
+      const vb = (svg.getAttribute("viewBox") || "0 0 640 360").split(/\s+/).map(parseFloat);
+      const cx = (vb[2] || 640) * 0.5;
+      const cy = (vb[3] || 360) * 0.5;
+      const tx = UIState.tree.panX;
+      const ty = UIState.tree.panY;
+      const k = UIState.tree.zoom;
+      world.setAttribute(
+        "transform",
+        "translate(" + (cx + tx).toFixed(1) + "," + (cy + ty).toFixed(1) + ") scale(" + k.toFixed(3) + ") translate(" + (-cx).toFixed(1) + "," + (-cy).toFixed(1) + ")"
+      );
+      if (zoomHud) {
+        zoomHud.textContent = Math.round(k * 100) + "% · " + zoomLodLabel(k);
+      }
+    }
+
+    function applyTreeStyle(style) {
+      UIState.tree.style = (style === "orthogonal") ? "orthogonal" : "curved";
+      svg.querySelectorAll(".tree-branch-edge").forEach(function(pathEl) {
+        const nx = parseFloat(pathEl.getAttribute("data-nx"));
+        const ny = parseFloat(pathEl.getAttribute("data-ny"));
+        const cx = parseFloat(pathEl.getAttribute("data-cx"));
+        const cy = parseFloat(pathEl.getAttribute("data-cy"));
+        if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(cx) || !Number.isFinite(cy)) return;
+        if (UIState.tree.style === "orthogonal") {
+          pathEl.setAttribute("d", "M " + nx + " " + ny + " L " + nx + " " + cy + " L " + cx + " " + cy);
+        } else {
+          const spanX = cx - nx;
+          const c1x = (nx + spanX * 0.48).toFixed(2);
+          const c2x = (nx + spanX * 0.52).toFixed(2);
+          pathEl.setAttribute("d", "M " + nx + " " + ny + " C " + c1x + " " + ny + ", " + c2x + " " + cy + ", " + cx + " " + cy);
+        }
+      });
+    }
+
+    function setTreeZoom(nextZoom) {
+      UIState.tree.zoom = Math.max(0.55, Math.min(3.5, nextZoom));
+      applyTreeTransform();
+    }
+
+    let panning = false;
+    let sx = 0;
+    let sy = 0;
+    svg.addEventListener("mousedown", function(e) {
+      if (e.target.closest && e.target.closest(".tree-leaf-node")) return;
+      panning = true;
+      sx = e.clientX;
+      sy = e.clientY;
+    });
+    window.addEventListener("mousemove", function(e) {
+      if (!panning) return;
+      UIState.tree.panX += (e.clientX - sx);
+      UIState.tree.panY += (e.clientY - sy);
+      sx = e.clientX;
+      sy = e.clientY;
+      applyTreeTransform();
+    });
+    window.addEventListener("mouseup", function() {
+      panning = false;
+    });
+    svg.addEventListener("wheel", function(e) {
+      e.preventDefault();
+      setTreeZoom(UIState.tree.zoom * (e.deltaY < 0 ? 1.12 : 0.88));
+    }, { passive: false });
+    svg.addEventListener("dblclick", function() {
+      UIState.tree.zoom = 1.0;
+      UIState.tree.panX = 0;
+      UIState.tree.panY = 0;
+      applyTreeTransform();
+    });
+
+    if (styleSelect) {
+      styleSelect.addEventListener("change", function(e) {
+        applyTreeStyle(e.target.value);
+      });
+    }
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { setTreeZoom(UIState.tree.zoom * 1.2); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { setTreeZoom(UIState.tree.zoom / 1.2); });
+    if (zoomFitBtn) {
+      zoomFitBtn.addEventListener("click", function() {
+        UIState.tree.zoom = 1.0;
+        UIState.tree.panX = 0;
+        UIState.tree.panY = 0;
+        applyTreeTransform();
+      });
+    }
+
+    applyTreeTransform();
   }
 
   function rerenderThemeAwareVisuals() {
@@ -2610,17 +4099,22 @@ def _build_dashboard_js() -> str:
     renderFeatureMapper();
     updateSelectedNodePanel(UIState.highlightSeqId);
     request3DRedraw();
-    request2DMapRedraw();
+    request2DMapRedraw(true);
     window.scrollTo(0, prevScrollY);
   }
 
   function initLiveSseConnection() {
     const badgeEl = document.getElementById("runtime-stream-status");
-    let sseUrl = window.MSA_SSE_URL || null;
+    let sseUrl = null;
+    if (typeof window.MSA_SSE_URL === "string" && /^\/(?!\/)/.test(window.MSA_SSE_URL)) {
+      sseUrl = window.MSA_SSE_URL;
+    }
     try {
       const params = new URLSearchParams(window.location.search);
-      if (params.get("sse")) sseUrl = params.get("sse");
-      else if (params.get("live") === "1" && /^https?:/.test(window.location.protocol)) {
+      const reqSse = params.get("sse");
+      if (reqSse && /^\/(?!\/)/.test(reqSse)) {
+        sseUrl = reqSse;
+      } else if (params.get("live") === "1" && /^https?:/.test(window.location.protocol)) {
         sseUrl = "/events";
       }
     } catch (e) {}
@@ -2694,13 +4188,45 @@ def _build_dashboard_js() -> str:
 
   const fontSlider = document.getElementById("font-size-slider");
   const fontLabel = document.getElementById("font-size-val");
+  const msaZoomOutBtn = document.getElementById("msa-zoom-out-btn");
+  const msaZoomInBtn = document.getElementById("msa-zoom-in-btn");
+  const msaZoomFitBtn = document.getElementById("msa-zoom-fit-btn");
+  const alnSectionEl = document.getElementById("alignment-viewer-section");
+
+  function setAlignmentCellSize(nextPx) {
+    const px = Math.max(6, Math.min(32, Math.round(nextPx)));
+    UIState.cellSize = px;
+    document.documentElement.style.setProperty("--cell-size", px + "px");
+    document.documentElement.style.setProperty("--cell-font", Math.max(8, px - 6) + "px");
+    if (alnSectionEl) alnSectionEl.classList.toggle("msa-lod-overview", px <= 9);
+    if (fontSlider) fontSlider.value = String(px);
+    if (fontLabel) {
+      const lod = px <= 9 ? "Overview" : (px >= 24 ? "Detail" : "Standard");
+      fontLabel.textContent = px + "px · " + lod;
+    }
+  }
+
   if (fontSlider) {
     fontSlider.addEventListener("input", function(e) {
-      const px = parseInt(e.target.value, 10);
-      document.documentElement.style.setProperty("--cell-size", px + "px");
-      document.documentElement.style.setProperty("--cell-font", Math.max(10, px - 6) + "px");
-      if (fontLabel) fontLabel.textContent = px + "px";
+      setAlignmentCellSize(parseInt(e.target.value, 10));
     });
+  }
+  if (msaZoomOutBtn) msaZoomOutBtn.addEventListener("click", function() { setAlignmentCellSize(UIState.cellSize - 2); });
+  if (msaZoomInBtn) msaZoomInBtn.addEventListener("click", function() { setAlignmentCellSize(UIState.cellSize + 2); });
+  if (msaZoomFitBtn) {
+    msaZoomFitBtn.addEventListener("click", function() {
+      const colsLen = Math.max(1, (MSA.columns || []).length);
+      const vpW = scrollViewportEl ? scrollViewportEl.clientWidth : 900;
+      const fitPx = Math.floor(vpW / colsLen);
+      setAlignmentCellSize(fitPx >= 18 ? 18 : Math.max(6, fitPx));
+    });
+  }
+  if (scrollViewportEl) {
+    scrollViewportEl.addEventListener("wheel", function(e) {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      setAlignmentCellSize(UIState.cellSize + (e.deltaY < 0 ? 2 : -2));
+    }, { passive: false });
   }
 
   const jumpInput = document.getElementById("jump-position-input");
@@ -2848,7 +4374,7 @@ def _build_dashboard_js() -> str:
           lines.push(s.aligned_sequence.slice(i, i + 60));
         }
       });
-      downloadBlob("aligned_sequences.fa", lines.join("\\n") + "\\n", "text/plain;charset=utf-8");
+      downloadBlob("aligned_sequences.fa", lines.join("\n") + "\n", "text/plain;charset=utf-8");
     });
   }
 
@@ -2887,7 +4413,7 @@ def _build_dashboard_js() -> str:
         }
       });
       parts.push("</svg>");
-      downloadBlob("alignment_visualization.svg", parts.join("\\n"), "image/svg+xml;charset=utf-8");
+      downloadBlob("alignment_visualization.svg", parts.join("\n"), "image/svg+xml;charset=utf-8");
     });
   }
 
@@ -2900,11 +4426,14 @@ def _build_dashboard_js() -> str:
       if (metric === "coverage") mat = MSA.identity_matrices.coverage;
       else if (metric === "overlap") mat = MSA.identity_matrices.overlap;
       else if (metric === "external" && MSA.identity_matrices.external_pim) mat = MSA.identity_matrices.external_pim;
-      const rows = [["Sequence_ID"].concat(ids).join(",")];
+      const rows = [["Sequence_ID"].concat(ids).map(csvCell).join(",")];
       for (let i = 0; i < ids.length; i++) {
-        rows.push([ids[i]].concat(mat[i].map(function(v) { return v.toFixed(2); })).join(","));
+        const rowVals = (mat[i] || []).map(function(v) {
+          return csvCell(safeNum(v, 0).toFixed(2));
+        });
+        rows.push([csvCell(ids[i])].concat(rowVals).join(","));
       }
-      downloadBlob("pairwise_identity_" + metric + ".csv", rows.join("\\n") + "\\n", "text/csv;charset=utf-8");
+      downloadBlob("pairwise_identity_" + metric + ".csv", rows.join("\n") + "\n", "text/csv;charset=utf-8");
     });
   }
 
@@ -2922,12 +4451,15 @@ def _build_dashboard_js() -> str:
 
   // Initial Empirical Render
   renderInputProfiles();
+  initConservationChartControls();
   renderConservationCoordinatePlot();
   renderAlignmentTracks();
+  initPimControls();
   renderPimMatrix("global");
   renderFeatureMapper();
   init3DStructuralDiagram();
   init2DRelationshipNodeMap();
+  initPhylotreeController();
   initLiveSseConnection();
 
   window.MSA_DASHBOARD = {
@@ -2939,6 +4471,36 @@ def _build_dashboard_js() -> str:
 """.strip()
 
 
+def _validate_alignment_metrics_parity(
+    alignment_path: Path,
+    metrics_data: Dict[str, Any],
+) -> None:
+    """Verify aligned FASTA records match the sequences embedded in metrics.json."""
+    try:
+        aln_raw = alignment_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise MSAValidationError(
+            f"Aligned FASTA file '{alignment_path.name}' is not valid UTF-8: {exc}"
+        ) from exc
+    aln_records = parse_fasta_records(aln_raw)
+    metrics_seqs = metrics_data.get("sequences")
+    if not isinstance(metrics_seqs, list) or len(metrics_seqs) < 2:
+        raise MSAValidationError("Metrics JSON must contain at least 2 entries in 'sequences'.")
+    if len(aln_records) != len(metrics_seqs):
+        raise MSAValidationError(
+            f"Alignment/metrics mismatch: FASTA has {len(aln_records)} sequences while "
+            f"metrics JSON has {len(metrics_seqs)}."
+        )
+    for idx, ((fa_id, _, fa_seq), m_seq) in enumerate(zip(aln_records, metrics_seqs)):
+        m_id = str(m_seq.get("id", ""))
+        m_aligned = str(m_seq.get("aligned_sequence", "")).upper()
+        if fa_id != m_id or fa_seq.upper() != m_aligned:
+            raise MSAValidationError(
+                f"Alignment/metrics mismatch at record {idx + 1}: "
+                f"FASTA '{fa_id}' does not match metrics '{m_id}'."
+            )
+
+
 def compile_dashboard(
     alignment_path: Path,
     metrics_path: Path,
@@ -2946,6 +4508,7 @@ def compile_dashboard(
     pim_path: Optional[Path] = None,
     tree_path: Optional[Path] = None,
     title: str = "Multiple Sequence Alignment Analysis",
+    execution_mode: str = "live",
 ) -> Path:
     """Assemble standalone DESIGN.md-compliant dashboard.html from MSA artifacts."""
     if not alignment_path.is_file():
@@ -2953,24 +4516,56 @@ def compile_dashboard(
     if not metrics_path.is_file():
         raise FileNotFoundError(f"Metrics JSON file not found: {metrics_path}")
 
-    metrics_data: Dict[str, Any] = json.loads(
-        metrics_path.read_text(encoding="utf-8")
-    )
-    external_pim = parse_pim_file(pim_path)
-    if external_pim and "matrix" in external_pim:
-        metrics_data["identity_matrices"]["external_pim"] = external_pim["matrix"]
+    try:
+        metrics_data: Dict[str, Any] = json.loads(
+            metrics_path.read_text(encoding="utf-8-sig")
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MSAValidationError(
+            f"Invalid metrics JSON file '{metrics_path.name}': {exc}"
+        ) from exc
+    if not isinstance(metrics_data, dict):
+        raise MSAValidationError("Metrics JSON root must be an object.")
+    for req_key in ("summary", "sequences", "columns", "identity_matrices"):
+        if req_key not in metrics_data:
+            raise MSAValidationError(f"Metrics JSON missing required key '{req_key}'.")
+
+    _validate_alignment_metrics_parity(alignment_path, metrics_data)
+
+    target_seq_ids = [str(s) for s in metrics_data["identity_matrices"]["sequence_ids"]]
+    if pim_path is not None:
+        external_pim = parse_pim_file(pim_path)
+        assert external_pim is not None
+        metrics_data["identity_matrices"]["external_pim"] = validate_and_align_pim(
+            external_pim, target_seq_ids
+        )
     else:
         metrics_data["identity_matrices"]["external_pim"] = metrics_data[
             "identity_matrices"
         ]["coverage"]
 
-    if tree_path is not None and tree_path.is_file():
-        newick_str = tree_path.read_text(encoding="utf-8").strip()
+    if tree_path is not None:
+        if not tree_path.is_file():
+            raise FileNotFoundError(f"Newick tree file not found: {tree_path}")
+        try:
+            newick_str = tree_path.read_text(encoding="utf-8-sig").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"Newick tree file '{tree_path.name}' is not valid UTF-8: {exc}"
+            ) from exc
+        if not newick_str:
+            raise ValueError(f"Newick tree file '{tree_path.name}' is empty.")
+        parsed_tree = parse_newick(newick_str)
+        tree_layout = compute_tree_layout(parsed_tree)
+        if not tree_layout["leaves"]:
+            raise ValueError(f"Newick tree file '{tree_path.name}' contains no leaves.")
     else:
         newick_str = build_newick_from_pim(
-            metrics_data["identity_matrices"]["sequence_ids"],
+            target_seq_ids,
             metrics_data["identity_matrices"]["global"],
         ).strip()
+        parsed_tree = parse_newick(newick_str)
+        tree_layout = compute_tree_layout(parsed_tree)
 
     features_obj = metrics_data.get(
         "features",
@@ -2984,8 +4579,6 @@ def compile_dashboard(
     )
     node_color_map = {st["id"]: st["color"] for st in node_states}
 
-    parsed_tree = parse_newick(newick_str)
-    tree_layout = compute_tree_layout(parsed_tree)
     tree_svg = render_tree_svg(newick_str, node_colors=node_color_map)
     input_profiles = compute_input_sequence_profiles(
         metrics_data["sequences"], node_states=node_states
@@ -2994,6 +4587,7 @@ def compile_dashboard(
         sequences=metrics_data["sequences"],
         identity_matrices=metrics_data["identity_matrices"],
         node_states=node_states,
+        input_profiles=input_profiles,
     )
     validation_records = compute_validation_telemetry(
         summary=metrics_data["summary"],
@@ -3001,6 +4595,7 @@ def compile_dashboard(
         features=features_obj,
         alignment_path=alignment_path,
         system_theme=system_theme,
+        execution_mode=execution_mode,
     )
 
     compact_columns = [
@@ -3021,6 +4616,7 @@ def compile_dashboard(
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     payload: Dict[str, Any] = {
         "title": title,
+        "execution_mode": execution_mode,
         "generated_at": generated_at,
         "system_theme": system_theme,
         "summary": metrics_data["summary"],
@@ -3072,7 +4668,21 @@ def compile_dashboard(
     )
 
     escaped_title = html.escape(title)
-    embedded_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    embedded_json = (
+        json.dumps(payload, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    header_provenance = (
+        "Offline Deterministic Mock (EMBL-EBI Clustal Omega schema)"
+        if execution_mode == "mock"
+        else (
+            "Pre-computed Alignment (EMBL-EBI Clustal Omega format)"
+            if execution_mode == "external"
+            else "EMBL-EBI Clustal Omega"
+        )
+    )
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en" data-theme="{system_theme}">
@@ -3091,7 +4701,7 @@ def compile_dashboard(
       <div class="header-brand">
         <h1 class="header-title">{escaped_title}</h1>
         <p class="header-meta">
-          <span>EMBL-EBI Clustal Omega</span>
+          <span>{html.escape(header_provenance)}</span>
           <span class="meta-divider">/</span>
           <span class="mono-inline">{summary["num_sequences"]} Sequences | {summary["alignment_length"]} Aligned Columns</span>
           <span class="meta-divider">/</span>
@@ -3197,7 +4807,7 @@ def compile_dashboard(
         <div class="pane-header">
           <div class="pane-heading-group">
             <h2 class="pane-title">Structural Data Diagram</h2>
-            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with deterministic software perspective projection</p>
+            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with Blinn-Phong WebGL shading, focal zoom, and adaptive LOD labels</p>
           </div>
           <div class="toolbar-controls">
             <label class="control-label" for="view-3d-mode-select">Projection
@@ -3209,18 +4819,31 @@ def compile_dashboard(
             <label class="control-label" for="edge-threshold-slider">Min Identity <span id="edge-threshold-val" class="mono-inline">15%</span>
               <input id="edge-threshold-slider" type="range" min="10" max="60" step="5" value="15" class="control-slider" />
             </label>
+            <div class="mode-seg-control" role="group" aria-label="3D Drag Mode">
+              <button id="drag-3d-orbit-btn" type="button" class="mode-seg-btn active" aria-pressed="true">Orbit</button>
+              <button id="drag-3d-pan-btn" type="button" class="mode-seg-btn" aria-pressed="false">Pan</button>
+            </div>
+            <div class="zoom-ctrl-group" role="group" aria-label="3D Zoom Controls">
+              <button id="zoom-3d-out-btn" type="button" class="zoom-icon-btn" title="Zoom Out 3D" aria-label="Zoom Out 3D">-</button>
+              <button id="zoom-3d-in-btn" type="button" class="zoom-icon-btn" title="Zoom In 3D" aria-label="Zoom In 3D">+</button>
+              <button id="reset-3d-view-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Reset & Fit 3D View" aria-label="Reset 3D View">Fit</button>
+            </div>
             <button id="toggle-autorotate-btn" type="button" class="action-btn action-btn-secondary">Auto-Orbit</button>
-            <button id="reset-3d-view-btn" type="button" class="action-btn action-btn-secondary">Reset</button>
           </div>
         </div>
         <div class="structural-split-grid">
-          <div class="viewport-stage">
-            <svg id="homology-3d-viewport" viewBox="0 0 640 380" preserveAspectRatio="xMidYMid meet">
+          <div id="homology-3d-stage" class="viewport-stage">
+            <canvas id="homology-3d-canvas" class="viewport-webgl-canvas" aria-hidden="true"></canvas>
+            <svg id="homology-3d-viewport" viewBox="0 0 640 440" preserveAspectRatio="xMidYMid meet">
 {initial_3d_svg}
             </svg>
+            <div id="homology-3d-tooltip" class="viz-floating-tooltip hidden"></div>
             <div class="viewport-hud">
-              <span>Drag: Orbit | Scroll: Zoom | Click: Select</span>
-              <span id="renderer-3d-mode-label">SVG Software Projection</span>
+              <span>Drag: Orbit | Shift/Right-Drag: Pan | Scroll: Focal Zoom</span>
+              <span class="hud-pill-group">
+                <span id="zoom-3d-hud" class="hud-pill">100% · Standard</span>
+                <button id="renderer-3d-mode-label" type="button" class="hud-pill hud-pill-btn" title="Toggle WebGL 3D / Shaded SVG 3D Projection">WebGL 3D</button>
+              </span>
             </div>
           </div>
           <aside class="inspector-side-cell" aria-label="Sequence Node Telemetry">
@@ -3232,12 +4855,27 @@ def compile_dashboard(
             </div>
             <div class="side-cell-block">
               <div class="side-block-heading">Semantic Node States</div>
-              <div style="display:flex;flex-direction:column;gap:5px;font-size:0.75rem;color:var(--text-secondary);">
-                <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Validated Reference Anchor</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Primary Homolog (40%+)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Paralog Group (25-40%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Intermediate (18-25%)</span>
-                <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Distant Outlier (under 18%)</span>
+              <div style="display:flex;flex-direction:column;gap:6px;font-size:0.75rem;color:var(--text-secondary);">
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><ellipse cx="8" cy="8" rx="7" ry="2.8" fill="none" stroke="#059669" stroke-width="1.2" transform="rotate(-18 8 8)"/><polygon points="8,1.5 13.5,8 8,14.5 2.5,8" fill="#059669"/></svg>
+                  Validated Reference Anchor
+                </span>
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8" fill="#0D9488"/><path d="M2.8,9 Q8,5.2 13.2,7.2" fill="none" stroke="#FFFFFF" stroke-width="1.4" stroke-opacity="0.8"/></svg>
+                  Primary Homolog (40%+)
+                </span>
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><polygon points="8,1.2 13.8,5.2 13.8,10.8 8,14.8 2.2,10.8 2.2,5.2" fill="#4F46E5"/><line x1="8" y1="1.2" x2="8" y2="14.8" stroke="#FFFFFF" stroke-width="0.9" stroke-opacity="0.5"/></svg>
+                  Paralog Group (25-40%)
+                </span>
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><polygon points="8,1.5 14.2,6.2 11.8,13.8 4.2,13.8 1.8,6.2" fill="#D97706"/></svg>
+                  Intermediate (18-25%)
+                </span>
+                <span class="legend-item">
+                  <svg class="legend-glyph-svg" viewBox="0 0 16 16" aria-hidden="true"><polygon points="8,1 10,5.2 14.5,4.2 11.5,8 14.5,11.8 10,10.8 8,15 6,10.8 1.5,11.8 4.5,8 1.5,4.2 6,5.2" fill="#E11D48"/></svg>
+                  Distant Outlier (under 18%)
+                </span>
               </div>
             </div>
           </aside>
@@ -3248,17 +4886,25 @@ def compile_dashboard(
         <div class="pane-header">
           <div class="pane-heading-group">
             <h2 class="pane-title">Interactive Relationship Node Map</h2>
-            <p class="pane-subtitle">Deterministic 2D pairwise homology graph with state-derived edge strokes</p>
+            <p class="pane-subtitle">Curved gradient homology topology with biochemical profile rings, ego focus, and focal zoom</p>
           </div>
           <div class="toolbar-controls">
-            <button id="reset-2d-map-btn" type="button" class="action-btn action-btn-secondary">Reset Pan/Zoom</button>
+            <label class="control-label" for="map-2d-threshold-slider">Min ID <span id="map-2d-threshold-val" class="mono-inline">14%</span>
+              <input id="map-2d-threshold-slider" type="range" min="10" max="60" step="2" value="14" class="control-slider" />
+            </label>
+            <div class="zoom-ctrl-group" role="group" aria-label="2D Map Zoom Controls">
+              <button id="zoom-2d-out-btn" type="button" class="zoom-icon-btn" title="Zoom Out Map" aria-label="Zoom Out Map">-</button>
+              <button id="zoom-2d-in-btn" type="button" class="zoom-icon-btn" title="Zoom In Map" aria-label="Zoom In Map">+</button>
+              <button id="reset-2d-map-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Reset & Fit Map" aria-label="Reset Pan/Zoom">Fit</button>
+            </div>
           </div>
         </div>
-        <div class="viewport-stage">
-          <svg id="relationship-node-map-svg" viewBox="0 0 540 380" preserveAspectRatio="xMidYMid meet"></svg>
+        <div id="relationship-map-stage" class="viewport-stage">
+          <svg id="relationship-node-map-svg" viewBox="0 0 540 440" preserveAspectRatio="xMidYMid meet"></svg>
+          <div id="relationship-map-tooltip" class="viz-floating-tooltip hidden"></div>
           <div class="viewport-hud">
-            <span>Drag Background: Pan | Scroll: Zoom | Click Node: Highlight</span>
-            <span>Coverage Identity Topology</span>
+            <span>Scroll: Focal Zoom | Drag Node: Move | Drag Canvas: Pan</span>
+            <span id="zoom-2d-hud" class="hud-pill">100% · Standard</span>
           </div>
         </div>
       </section>
@@ -3268,18 +4914,30 @@ def compile_dashboard(
       <div class="pane-header">
         <div class="pane-heading-group">
           <h2 class="pane-title">Positional Conservation &amp; Entropy Profile</h2>
-          <p class="pane-subtitle">Column-wise conservation index C<sub>j</sub> and normalized Shannon entropy across alignment coordinates (click to jump)</p>
+          <p class="pane-subtitle">Monotone spline C<sub>j</sub> &amp; Shannon entropy H<sub>j</sub> with focal horizontal zoom, gap strip, and active-site callouts</p>
         </div>
-        <div class="series-legend">
-          <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Conservation (C<sub>j</sub>)</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Normalized Entropy (H<sub>j</sub>)</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Invariant Column</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>Moderate Threshold (0.45)</span>
-          <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Projected Active Site</span>
+        <div class="toolbar-controls">
+          <div class="series-legend">
+            <span class="legend-item"><i class="legend-swatch" style="background:#0D9488;"></i>Conservation (C<sub>j</sub>)</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:#4F46E5;"></i>Entropy (H<sub>j</sub>)</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:#059669;"></i>Invariant</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:#D97706;"></i>0.45 Guide</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:#E11D48;"></i>Active Site</span>
+          </div>
+          <div class="zoom-ctrl-group" role="group" aria-label="Conservation Chart Zoom Controls">
+            <button id="chart-zoom-out-btn" type="button" class="zoom-icon-btn" title="Zoom Out Chart" aria-label="Zoom Out Chart">-</button>
+            <button id="chart-zoom-in-btn" type="button" class="zoom-icon-btn" title="Zoom In Chart" aria-label="Zoom In Chart">+</button>
+            <button id="chart-zoom-fit-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Reset Chart Zoom" aria-label="Reset Chart Zoom">Fit</button>
+          </div>
         </div>
       </div>
-      <div class="chart-stage">
+      <div id="conservation-chart-stage" class="chart-stage">
         <svg id="conservation-chart-svg" role="img" aria-label="Positional Conservation and Shannon Entropy Coordinate Plot"></svg>
+        <div id="conservation-chart-tooltip" class="viz-floating-tooltip hidden"></div>
+      </div>
+      <div class="chart-footer-bar">
+        <span>Scroll over plot: Zoom into Column | Drag: Pan Region | Click: Inspect Column</span>
+        <span id="chart-zoom-hud" class="hud-pill">1.0x · Overview</span>
       </div>
     </section>
 
@@ -3398,6 +5056,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Custom dashboard title.",
     )
     parser.add_argument(
+        "--execution-mode",
+        type=str,
+        choices=("live", "mock", "external"),
+        default="live",
+        help="Provenance execution mode recorded in dashboard metadata.",
+    )
+    parser.add_argument(
         "-o",
         "--output",
         type=Path,
@@ -3418,9 +5083,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             pim_path=args.pim,
             tree_path=args.tree,
             title=args.title,
+            execution_mode=args.execution_mode,
         )
         return 0
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, MSAValidationError, ValueError, OSError) as exc:
         logger.error("%s", exc)
         return 1
     except Exception as exc:  # pragma: no cover

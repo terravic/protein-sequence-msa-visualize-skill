@@ -31,10 +31,13 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -70,6 +73,11 @@ MAX_SEQUENCES = 4000
 POLL_INTERVAL_SECONDS = 10.0
 MAX_POLL_TIMEOUT_SECONDS = 15 * 60  # 15 minutes
 DEFAULT_QPS = 1.0
+VALID_PROTEIN_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ-.")
+_EBI_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_EBI_TRANSIENT_STATUSES = frozenset({"RUNNING", "QUEUED", "PENDING", "STARTED"})
+_EBI_TERMINAL_ERROR_STATUSES = frozenset({"ERROR", "FAILURE", "NOT_FOUND", "EXPIRED"})
+_NEWICK_SPECIAL_CHARS = frozenset("(),:;[]' \t\r\n")
 
 LICENSE_NOTIFICATION_TEXT = (
     "Notification: Please check the EMBL-EBI terms of use at "
@@ -102,18 +110,32 @@ class _FallbackHttpResponse:
             )
 
 
+def _validate_positive_finite(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number.")
+    return float(value)
+
+
+def _method_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 class PoliteHttpClient:
     """Rate-limited HTTP client enforcing 1.0 QPS politeness for EMBL-EBI."""
 
     def __init__(self, qps: float = DEFAULT_QPS, timeout: float = 30.0) -> None:
-        if qps <= 0:
-            raise ValueError("qps must be positive.")
-        self.qps = qps
-        self.min_interval = 1.0 / qps
-        self.timeout = timeout
+        self.qps = _validate_positive_finite("qps", qps)
+        self.min_interval = 1.0 / self.qps
+        self.timeout = _validate_positive_finite("timeout", timeout)
         self._last_request_ts: float = 0.0
         self._external_client = (
-            _PoliteHttpClientExternal(qps=qps)
+            _PoliteHttpClientExternal(qps=self.qps)
             if _PoliteHttpClientExternal is not None
             else None
         )
@@ -126,12 +148,23 @@ class PoliteHttpClient:
         self._last_request_ts = time.monotonic()
 
     def post(self, url: str, data: Dict[str, Any]) -> Any:
-        if self._external_client is not None and hasattr(_PoliteHttpClientExternal, "post"):
-            return self._external_client.post(url, data=data)
+        if self._external_client is not None and hasattr(self._external_client, "post"):
+            kwargs: Dict[str, Any] = {"data": data}
+            if _method_accepts_kwarg(self._external_client.post, "timeout"):
+                kwargs["timeout"] = self.timeout
+            try:
+                return self._external_client.post(url, **kwargs)
+            except MSAApiError:
+                raise
+            except Exception as exc:
+                raise MSAApiError(f"HTTP POST failed for {url}: {exc}") from exc
         self._throttle()
         if _requests is not None:
-            resp = _requests.post(url, data=data, timeout=self.timeout)
-            return _FallbackHttpResponse(resp.status_code, resp.text)
+            try:
+                resp = _requests.post(url, data=data, timeout=self.timeout)
+                return _FallbackHttpResponse(resp.status_code, resp.text)
+            except Exception as exc:
+                raise MSAApiError(f"HTTP POST failed for {url}: {exc}") from exc
         encoded = urllib.parse.urlencode(data).encode("utf-8")
         req = urllib.request.Request(url, data=encoded, method="POST")
         try:
@@ -141,14 +174,27 @@ class PoliteHttpClient:
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
             return _FallbackHttpResponse(exc.code, body)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise MSAApiError(f"HTTP POST failed for {url}: {exc}") from exc
 
     def get(self, url: str) -> Any:
-        if self._external_client is not None and hasattr(_PoliteHttpClientExternal, "get"):
-            return self._external_client.get(url)
+        if self._external_client is not None and hasattr(self._external_client, "get"):
+            kwargs: Dict[str, Any] = {}
+            if _method_accepts_kwarg(self._external_client.get, "timeout"):
+                kwargs["timeout"] = self.timeout
+            try:
+                return self._external_client.get(url, **kwargs)
+            except MSAApiError:
+                raise
+            except Exception as exc:
+                raise MSAApiError(f"HTTP GET failed for {url}: {exc}") from exc
         self._throttle()
         if _requests is not None:
-            resp = _requests.get(url, timeout=self.timeout)
-            return _FallbackHttpResponse(resp.status_code, resp.text)
+            try:
+                resp = _requests.get(url, timeout=self.timeout)
+                return _FallbackHttpResponse(resp.status_code, resp.text)
+            except Exception as exc:
+                raise MSAApiError(f"HTTP GET failed for {url}: {exc}") from exc
         req = urllib.request.Request(url, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -157,6 +203,8 @@ class PoliteHttpClient:
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
             return _FallbackHttpResponse(exc.code, body)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise MSAApiError(f"HTTP GET failed for {url}: {exc}") from exc
 
 
 def resolve_skill_root() -> Path:
@@ -173,7 +221,10 @@ def resolve_workspace_root() -> Path:
     return skill_root
 
 
-def ensure_license_guard(workspace_root: Optional[Path] = None) -> Path:
+def ensure_license_guard(
+    workspace_root: Optional[Path] = None,
+    allow_write: bool = True,
+) -> Path:
     """Verify or create the EMBL-EBI license notification file in .licenses/."""
     root = workspace_root or resolve_workspace_root()
     licenses_dir = root / ".licenses"
@@ -185,16 +236,54 @@ def ensure_license_guard(workspace_root: Optional[Path] = None) -> Path:
     if fallback_license.exists():
         return fallback_license
 
-    licenses_dir.mkdir(parents=True, exist_ok=True)
+    if not allow_write:
+        logger.info("Notice: %s", LICENSE_NOTIFICATION_TEXT)
+        return primary_license
+
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     content = f"{LICENSE_NOTIFICATION_TEXT}\nTimestamp: {timestamp}\n"
-    primary_license.write_text(content, encoding="utf-8")
-    logger.info("Notice: %s", LICENSE_NOTIFICATION_TEXT)
-    logger.info(
-        "Created license verification file at %s",
-        os.path.relpath(primary_license, Path.cwd()),
-    )
+    try:
+        licenses_dir.mkdir(parents=True, exist_ok=True)
+        primary_license.write_text(content, encoding="utf-8")
+        logger.info("Notice: %s", LICENSE_NOTIFICATION_TEXT)
+        logger.info(
+            "Created license verification file at %s",
+            _format_rel_path(primary_license),
+        )
+    except OSError as exc:
+        logger.info("Notice: %s", LICENSE_NOTIFICATION_TEXT)
+        logger.warning(
+            "Could not create license verification file at %s (%s); continuing read-only.",
+            _format_rel_path(primary_license),
+            exc,
+        )
     return primary_license
+
+
+def _parse_env_value(raw_val: str) -> str:
+    """Parse a single .env value with symmetric quote stripping and inline comment handling."""
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote_char = val[0]
+        idx = 1
+        out: List[str] = []
+        while idx < len(val):
+            ch = val[idx]
+            if quote_char == '"' and ch == "\\" and idx + 1 < len(val):
+                out.append(val[idx + 1])
+                idx += 2
+                continue
+            if ch == quote_char:
+                return "".join(out)
+            out.append(ch)
+            idx += 1
+        # Unterminated quote: preserve verbatim instead of stripping asymmetrically
+        return val
+    if val.startswith("#"):
+        return ""
+    return re.split(r"\s+#", val, maxsplit=1)[0].strip()
 
 
 def _parse_env_file(env_path: Path) -> None:
@@ -202,18 +291,18 @@ def _parse_env_file(env_path: Path) -> None:
     if not env_path.is_file():
         return
     try:
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
-            if line.startswith("export "):
-                line = line[len("export ") :].strip()
-            key, val = line.split("=", 1)
+            if re.match(r"^export\s+", line):
+                line = re.sub(r"^export\s+", "", line, count=1).strip()
+            key, raw_val = line.split("=", 1)
             key = key.strip()
-            val = val.strip().strip("'").strip('"')
+            val = _parse_env_value(raw_val)
             if key and key not in os.environ:
                 os.environ[key] = val
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
 
 
@@ -248,6 +337,7 @@ def parse_fasta_records(fasta_text: str) -> List[Tuple[str, str, str]]:
     Raises:
         MSAValidationError: If FASTA syntax is malformed or contains empty sequences.
     """
+    fasta_text = fasta_text.lstrip("\ufeff")
     records: List[Tuple[str, str, str]] = []
     current_id: Optional[str] = None
     current_desc: str = ""
@@ -309,7 +399,12 @@ def validate_input_fasta(input_path: Path) -> Tuple[str, List[Tuple[str, str, st
     if file_size == 0:
         raise MSAValidationError(f"Input FASTA file is empty: {input_path}")
 
-    raw_text = input_path.read_text(encoding="utf-8")
+    try:
+        raw_text = input_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise MSAValidationError(
+            f"Input FASTA file '{input_path.name}' is not valid UTF-8: {exc}"
+        ) from exc
     records = parse_fasta_records(raw_text)
 
     num_seqs = len(records)
@@ -324,8 +419,23 @@ def validate_input_fasta(input_path: Path) -> Tuple[str, List[Tuple[str, str, st
             f"of {MAX_SEQUENCES} sequences."
         )
 
+    seen_ids: set[str] = set()
     for seq_id, _, seq in records:
-        ungapped = seq.replace("-", "").replace(".", "")
+        if seq_id in seen_ids:
+            raise MSAValidationError(
+                f"Duplicate sequence identifier '{seq_id}' found in FASTA input."
+            )
+        seen_ids.add(seq_id)
+        upper_seq = seq.upper()
+        invalid_chars = sorted(
+            {ch for ch in upper_seq if ch not in VALID_PROTEIN_ALPHABET}
+        )
+        if invalid_chars:
+            sample_bad = "".join(invalid_chars[:10])
+            raise MSAValidationError(
+                f"Sequence '{seq_id}' contains invalid non-IUPAC protein character(s): {sample_bad!r}."
+            )
+        ungapped = upper_seq.replace("-", "").replace(".", "")
         if not ungapped:
             raise MSAValidationError(
                 f"Sequence '{seq_id}' contains no amino acid residues."
@@ -486,15 +596,22 @@ def _compute_pim_from_aligned(
     }
 
 
+def _quote_newick_label(label: str) -> str:
+    """Quote a Newick leaf label if it contains Newick delimiters or whitespace."""
+    if any(ch in _NEWICK_SPECIAL_CHARS for ch in label):
+        return "'" + label.replace("'", "''") + "'"
+    return label
+
+
 def build_newick_from_pim(seq_ids: List[str], matrix: List[List[float]]) -> str:
     """Construct a valid hierarchical Newick guide tree using UPGMA clustering."""
     if not seq_ids:
         return "();"
     if len(seq_ids) == 1:
-        return f"({seq_ids[0]}:0.01000);"
+        return f"({_quote_newick_label(seq_ids[0])}:0.01000);"
 
     clusters: Dict[int, Tuple[str, float, int]] = {
-        i: (sid, 0.0, 1) for i, sid in enumerate(seq_ids)
+        i: (_quote_newick_label(sid), 0.0, 1) for i, sid in enumerate(seq_ids)
     }
     dists: Dict[Tuple[int, int], float] = {}
     n = len(seq_ids)
@@ -566,7 +683,7 @@ def execute_mock_alignment(
         if fa_path.is_file() and pim_path.is_file() and tree_path.is_file():
             logger.info(
                 "Loaded pre-computed globin fixtures from %s",
-                os.path.relpath(sample_dir, Path.cwd()),
+                _format_rel_path(sample_dir),
             )
             return (
                 fa_path.read_text(encoding="utf-8"),
@@ -595,6 +712,9 @@ def submit_and_poll_ebi(
     timeout_seconds: float = MAX_POLL_TIMEOUT_SECONDS,
 ) -> Tuple[str, str, str]:
     """Submit MSA job to EMBL-EBI Clustal Omega API, poll status, and fetch results."""
+    poll_interval = _validate_positive_finite("poll_interval", poll_interval)
+    timeout_seconds = _validate_positive_finite("timeout_seconds", timeout_seconds)
+
     client = http_client or PoliteHttpClient(qps=DEFAULT_QPS)
     run_url = f"{EBI_CLUSTALO_BASE_URL}/run"
     payload = {
@@ -610,11 +730,14 @@ def submit_and_poll_ebi(
     if hasattr(run_resp, "raise_for_status"):
         run_resp.raise_for_status()
     job_id = run_resp.text.strip()
-    if not job_id:
-        raise MSAApiError("EBI Clustal Omega returned an empty job_id.")
+    if not job_id or not _EBI_JOB_ID_RE.fullmatch(job_id):
+        raise MSAApiError(
+            f"EBI Clustal Omega returned an invalid job_id: {job_id[:120]!r}"
+        )
+    quoted_job_id = urllib.parse.quote(job_id, safe="")
     logger.info("Submitted EBI Clustal Omega job_id: %s", job_id)
 
-    status_url = f"{EBI_CLUSTALO_BASE_URL}/status/{job_id}"
+    status_url = f"{EBI_CLUSTALO_BASE_URL}/status/{quoted_job_id}"
     start_ts = time.monotonic()
     while True:
         status_resp = client.get(status_url)
@@ -625,9 +748,13 @@ def submit_and_poll_ebi(
 
         if status == "FINISHED":
             break
-        if status in ("ERROR", "FAILURE", "NOT_FOUND"):
+        if status in _EBI_TERMINAL_ERROR_STATUSES:
             raise MSAApiError(
                 f"EBI Clustal Omega job {job_id} terminated with status: {status}"
+            )
+        if status not in _EBI_TRANSIENT_STATUSES:
+            raise MSAApiError(
+                f"EBI Clustal Omega returned unexpected status for job {job_id}: {status[:120]!r}"
             )
         if (time.monotonic() - start_ts) >= timeout_seconds:
             raise MSAApiError(
@@ -635,29 +762,48 @@ def submit_and_poll_ebi(
             )
         time.sleep(poll_interval)
 
-    fa_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{job_id}/fa")
+    fa_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/fa")
     if hasattr(fa_resp, "raise_for_status"):
         fa_resp.raise_for_status()
     aligned_fasta = fa_resp.text
 
+    try:
+        aligned_records = parse_fasta_records(aligned_fasta)
+    except MSAValidationError as exc:
+        raise MSAApiError(
+            f"EBI Clustal Omega returned malformed aligned FASTA for job {job_id}: {exc}"
+        ) from exc
+    if len(aligned_records) < MIN_SEQUENCES:
+        raise MSAApiError(
+            f"EBI Clustal Omega returned {len(aligned_records)} sequence(s) for job {job_id}; expected >= {MIN_SEQUENCES}."
+        )
+    expected_len = len(aligned_records[0][2])
+    if expected_len == 0 or any(len(seq) != expected_len for _, _, seq in aligned_records):
+        raise MSAApiError(
+            f"EBI Clustal Omega returned non-uniform or empty alignment for job {job_id}."
+        )
+
     pim_text = ""
     try:
-        pim_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{job_id}/pim")
+        pim_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/pim")
         if getattr(pim_resp, "status_code", 200) < 400:
-            pim_text = pim_resp.text
+            candidate_pim = pim_resp.text.strip()
+            if candidate_pim and not candidate_pim.startswith("<"):
+                pim_text = pim_resp.text
     except Exception as exc:  # pragma: no cover - defensive fallback
         logger.warning("Could not retrieve optional PIM endpoint: %s", exc)
 
     tree_text = ""
     try:
-        tree_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{job_id}/phylotree")
+        tree_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/phylotree")
         if getattr(tree_resp, "status_code", 200) < 400:
-            tree_text = tree_resp.text
+            candidate_tree = tree_resp.text.strip()
+            if candidate_tree and not candidate_tree.startswith("<"):
+                tree_text = tree_resp.text
     except Exception as exc:  # pragma: no cover - defensive fallback
         logger.warning("Could not retrieve optional phylotree endpoint: %s", exc)
 
     if not pim_text or not tree_text:
-        aligned_records = parse_fasta_records(aligned_fasta)
         computed_pim = _compute_pim_from_aligned(aligned_records)
         if not pim_text:
             pim_text = json.dumps(computed_pim, indent=2) + "\n"
@@ -679,7 +825,7 @@ def run_alignment(
     http_client: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Validate input, enforce license guard, and execute MSA alignment."""
-    ensure_license_guard()
+    ensure_license_guard(allow_write=not dry_run)
     raw_fasta, records = validate_input_fasta(input_fasta)
     email = load_user_email()
 

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -23,16 +24,58 @@ import sys
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SKILL_SUBDIR = PROJECT_ROOT / "skills" / "protein_sequence_msa_visualize"
+_STRIPPED_ENV_KEYS = frozenset(
+    {"USER_EMAIL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+)
 
 
 def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in _STRIPPED_ENV_KEYS
+    }
     return subprocess.run(
         [sys.executable, "-B", *args],
         cwd=str(PROJECT_ROOT),
+        env=env,
         capture_output=True,
         text=True,
+        timeout=60,
         check=False,
     )
+
+
+def _assert_dashboard_controls_bound_in_js(html_content: str) -> None:
+    scripts = re.findall(r"<script>(.*?)</script>", html_content, flags=re.DOTALL)
+    assert scripts, "Dashboard HTML must contain an inline controller <script>"
+    js_code = scripts[-1]
+
+    # Render PIM inside SVG instead of wiping #pim-heatmap-container with <table class='pim-table'>
+    assert "pim-heatmap-svg" in js_code
+    assert "<table class='pim-table'>" not in js_code
+
+    html_markup = re.sub(
+        r"<script\b[^>]*>.*?</script>", "", html_content, flags=re.DOTALL
+    )
+    interactive_ids: set[str] = set()
+    for m in re.finditer(
+        r"<(?:button|input|select|canvas|svg|tbody|pre)\b[^>]*\bid=\"([a-zA-Z0-9_-]+)\"",
+        html_markup,
+    ):
+        interactive_ids.add(m.group(1))
+    for m in re.finditer(
+        r"\bid=\"([a-zA-Z0-9_-]+(?:hud|tooltip|val|banner|stage|grid|body|title|badge|details|status))\"",
+        html_markup,
+    ):
+        interactive_ids.add(m.group(1))
+
+    missing = sorted(
+        ctrl_id
+        for ctrl_id in interactive_ids
+        if ctrl_id not in js_code and not ctrl_id.startswith("theme-btn-")
+    )
+    assert missing == [], f"Unbound interactive HTML control IDs in JS: {missing}"
 
 
 def test_end_to_end_pipeline_globins_with_features(tmp_path: Path) -> None:
@@ -76,6 +119,9 @@ def test_end_to_end_pipeline_globins_with_features(tmp_path: Path) -> None:
     assert "Input Sequences &amp; Residue Composition" in html_content
     assert "homology-3d-viewport" in html_content
     assert "3D Sequence Homology Network" in html_content
+    assert "Offline Deterministic Mock" in html_content
+    assert "1.0 QPS polite-http" not in html_content
+    _assert_dashboard_controls_bound_in_js(html_content)
 
 
 def test_root_dashboard_and_ui_requirements() -> None:
@@ -134,6 +180,17 @@ def test_root_dashboard_and_ui_requirements() -> None:
     assert "Interactive Relationship Node Map" in html_content
     assert "3D Sequence Homology Network" in html_content
     assert "3D Conservation Landscape" in html_content
+    _assert_dashboard_controls_bound_in_js(html_content)
+
+
+def test_root_and_skill_subdir_script_mirror_parity() -> None:
+    root_scripts = sorted(p.name for p in (PROJECT_ROOT / "scripts").glob("*.py"))
+    skill_scripts = sorted(p.name for p in (SKILL_SUBDIR / "scripts").glob("*.py"))
+    assert root_scripts == skill_scripts
+    for name in root_scripts:
+        root_bytes = (PROJECT_ROOT / "scripts" / name).read_bytes()
+        skill_bytes = (SKILL_SUBDIR / "scripts" / name).read_bytes()
+        assert root_bytes == skill_bytes, f"Mirror drift detected in scripts/{name}"
 
 
 def test_end_to_end_pipeline_ubiquitin_and_skill_subdir_parity(tmp_path: Path) -> None:

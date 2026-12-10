@@ -25,6 +25,7 @@ import argparse
 import html
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -46,150 +47,310 @@ SEMANTIC_SERIES_PALETTE = (
 )
 
 
+def _validate_pim_structure(
+    seq_ids: Any,
+    matrix: Any,
+    source_desc: str,
+) -> Tuple[List[str], List[List[float]]]:
+    """Validate that PIM sequence_ids and matrix form a clean square N x N numeric matrix."""
+    if not isinstance(seq_ids, list) or len(seq_ids) < 2:
+        raise ValueError(f"{source_desc}: 'sequence_ids' must be a list of at least 2 IDs.")
+    clean_ids: List[str] = []
+    seen: set[str] = set()
+    for item in seq_ids:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{source_desc}: every sequence_id must be a non-empty string.")
+        sid = item.strip()
+        if sid in seen:
+            raise ValueError(f"{source_desc}: duplicate sequence_id '{sid}' in PIM.")
+        seen.add(sid)
+        clean_ids.append(sid)
+
+    n = len(clean_ids)
+    if not isinstance(matrix, list) or len(matrix) != n:
+        raise ValueError(
+            f"{source_desc}: matrix row count ({len(matrix) if isinstance(matrix, list) else 'invalid'}) "
+            f"does not match sequence_ids count ({n})."
+        )
+    clean_matrix: List[List[float]] = []
+    for r_idx, row in enumerate(matrix):
+        if not isinstance(row, list) or len(row) != n:
+            raise ValueError(
+                f"{source_desc}: matrix row {r_idx} has length "
+                f"{len(row) if isinstance(row, list) else 'invalid'}, expected {n}."
+            )
+        clean_row: List[float] = []
+        for c_idx, val in enumerate(row):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(
+                    f"{source_desc}: non-numeric PIM value at ({r_idx}, {c_idx}): {val!r}."
+                )
+            clean_row.append(round(float(val), 2))
+        clean_matrix.append(clean_row)
+    return clean_ids, clean_matrix
+
+
+def validate_and_align_pim(
+    pim_data: Dict[str, Any],
+    target_seq_ids: List[str],
+) -> List[List[float]]:
+    """Validate an external PIM dict and reorder its rows/columns to match target_seq_ids."""
+    pim_ids, pim_matrix = _validate_pim_structure(
+        pim_data.get("sequence_ids"),
+        pim_data.get("matrix"),
+        "External PIM",
+    )
+    if len(pim_ids) != len(target_seq_ids) or set(pim_ids) != set(target_seq_ids):
+        missing = sorted(set(target_seq_ids) - set(pim_ids))
+        extra = sorted(set(pim_ids) - set(target_seq_ids))
+        raise ValueError(
+            f"External PIM sequence_ids do not match alignment sequences "
+            f"(expected {len(target_seq_ids)}, got {len(pim_ids)}; "
+            f"missing={missing[:5]}, extra={extra[:5]})."
+        )
+    idx_by_id = {sid: idx for idx, sid in enumerate(pim_ids)}
+    order = [idx_by_id[sid] for sid in target_seq_ids]
+    return [[pim_matrix[i][j] for j in order] for i in order]
+
+
 def parse_pim_file(pim_path: Optional[Path]) -> Optional[Dict[str, Any]]:
-    """Parse a Percent Identity Matrix from JSON or Clustal Omega text format."""
-    if pim_path is None or not pim_path.is_file():
+    """Parse and validate a Percent Identity Matrix from JSON or Clustal Omega text format."""
+    if pim_path is None:
         return None
-    raw = pim_path.read_text(encoding="utf-8").strip()
+    if not pim_path.is_file():
+        raise FileNotFoundError(f"PIM file not found: {pim_path}")
+    try:
+        raw = pim_path.read_text(encoding="utf-8-sig").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"PIM file '{pim_path.name}' is not valid UTF-8: {exc}") from exc
     if not raw:
-        return None
+        raise ValueError(f"PIM file '{pim_path.name}' is empty.")
 
     if raw.startswith("{"):
         try:
             data = json.loads(raw)
-            if "matrix" in data and "sequence_ids" in data:
-                return data
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in PIM file '{pim_path.name}': {exc}") from exc
+        if not isinstance(data, dict) or "matrix" not in data or "sequence_ids" not in data:
+            raise ValueError(
+                f"PIM JSON file '{pim_path.name}' must be an object with 'sequence_ids' and 'matrix'."
+            )
+        clean_ids, clean_matrix = _validate_pim_structure(
+            data["sequence_ids"], data["matrix"], f"PIM file '{pim_path.name}'"
+        )
+        return {
+            **data,
+            "sequence_ids": clean_ids,
+            "matrix": clean_matrix,
+        }
 
     # Parse Clustal text PIM format:
     # 1: sp|P69905|HBA_HUMAN 100.00 43.66 ...
     seq_ids: List[str] = []
     matrix: List[List[float]] = []
-    for line in raw.splitlines():
+    for line_num, line in enumerate(raw.splitlines(), start=1):
         s = line.strip()
         if not s or s.startswith("#"):
             continue
         cleaned = re.sub(r"^\d+\s*:\s*", "", s)
         tokens = cleaned.split()
         if len(tokens) < 2:
-            continue
+            raise ValueError(
+                f"Malformed PIM line {line_num} in '{pim_path.name}': expected sequence ID and scores."
+            )
         seq_id = tokens[0]
         row_vals: List[float] = []
         for tok in tokens[1:]:
             try:
-                row_vals.append(round(float(tok), 2))
-            except ValueError:
-                continue
-        if row_vals:
-            seq_ids.append(seq_id)
-            matrix.append(row_vals)
+                num = float(tok)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Non-numeric PIM entry {tok!r} on line {line_num} of '{pim_path.name}'."
+                ) from exc
+            if not math.isfinite(num):
+                raise ValueError(
+                    f"Non-finite PIM entry {tok!r} on line {line_num} of '{pim_path.name}'."
+                )
+            row_vals.append(round(num, 2))
+        seq_ids.append(seq_id)
+        matrix.append(row_vals)
 
-    if seq_ids and matrix:
-        return {
-            "description": "Parsed Clustal Omega Percent Identity Matrix",
-            "sequence_ids": seq_ids,
-            "matrix": matrix,
-            "raw_pim_text": raw,
-        }
-    return None
+    clean_ids, clean_matrix = _validate_pim_structure(
+        seq_ids, matrix, f"PIM file '{pim_path.name}'"
+    )
+    return {
+        "description": "Parsed Clustal Omega Percent Identity Matrix",
+        "sequence_ids": clean_ids,
+        "matrix": clean_matrix,
+        "raw_pim_text": raw,
+    }
 
 
 def parse_newick(newick_str: str) -> Dict[str, Any]:
-    """Parse a Newick tree string into a nested dictionary hierarchy.
+    """Iteratively parse a Newick tree string into a nested dictionary hierarchy.
 
-    Returns a dictionary node:
-        {"name": str, "length": float, "children": List[node]}
+    Supports single-quoted labels (with '' escape), enforces balanced parentheses,
+    and avoids recursion limits for large trees (>= 4,000 leaves).
     """
-    cleaned = "".join(newick_str.strip().split())
-    if cleaned.endswith(";"):
-        cleaned = cleaned[:-1]
-    if not cleaned:
+    s = newick_str.lstrip("\ufeff").strip()
+    if s.endswith(";"):
+        s = s[:-1].rstrip()
+    if not s:
         return {"name": "root", "length": 0.0, "children": []}
 
     pos = 0
-    n = len(cleaned)
+    n = len(s)
 
-    def _parse_subtree() -> Dict[str, Any]:
+    def _skip_ws() -> None:
         nonlocal pos
-        children: List[Dict[str, Any]] = []
-        if pos < n and cleaned[pos] == "(":
-            pos += 1  # consume '('
-            while True:
-                children.append(_parse_subtree())
-                if pos < n and cleaned[pos] == ",":
-                    pos += 1
-                elif pos < n and cleaned[pos] == ")":
-                    pos += 1
-                    break
-                else:
-                    break
-
-        label_chars: List[str] = []
-        while pos < n and cleaned[pos] not in (",", ")", ":", ";"):
-            label_chars.append(cleaned[pos])
+        while pos < n and s[pos].isspace():
             pos += 1
-        name = "".join(label_chars).strip()
 
-        branch_len = 0.0
-        if pos < n and cleaned[pos] == ":":
+    def _read_label() -> str:
+        nonlocal pos
+        _skip_ws()
+        if pos >= n:
+            return ""
+        if s[pos] == "'":
             pos += 1
-            len_chars: List[str] = []
-            while pos < n and cleaned[pos] not in (",", ")", ";"):
-                len_chars.append(cleaned[pos])
+            chars: List[str] = []
+            while pos < n:
+                ch = s[pos]
+                if ch == "'":
+                    if pos + 1 < n and s[pos + 1] == "'":
+                        chars.append("'")
+                        pos += 2
+                        continue
+                    pos += 1
+                    return "".join(chars)
+                chars.append(ch)
                 pos += 1
-            try:
-                branch_len = max(0.0, float("".join(len_chars)))
-            except ValueError:
-                branch_len = 0.0
+            raise ValueError("Unterminated single-quoted label in Newick string.")
+        start = pos
+        while pos < n and s[pos] not in (",", ")", "(", ":", ";") and not s[pos].isspace():
+            pos += 1
+        return s[start:pos].strip()
 
-        return {
-            "name": name,
-            "length": round(branch_len, 5),
-            "children": children,
-        }
+    def _read_length() -> float:
+        nonlocal pos
+        _skip_ws()
+        if pos >= n or s[pos] != ":":
+            return 0.0
+        pos += 1
+        _skip_ws()
+        start = pos
+        while pos < n and s[pos] not in (",", ")", "(", ";") and not s[pos].isspace():
+            pos += 1
+        tok = s[start:pos]
+        if not tok:
+            raise ValueError(f"Missing branch length after ':' at position {start} in Newick string.")
+        try:
+            val = float(tok)
+        except ValueError as exc:
+            raise ValueError(f"Invalid branch length {tok!r} in Newick string.") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite branch length {tok!r} in Newick string.")
+        return round(max(0.0, val), 5)
 
-    tree = _parse_subtree()
-    if not tree.get("name") and tree.get("children"):
-        tree["name"] = "root"
-    return tree
+    root: Dict[str, Any] = {"name": "", "length": 0.0, "children": []}
+    current = root
+    stack: List[Dict[str, Any]] = []
+    expect_node = True
+
+    while True:
+        _skip_ws()
+        if pos >= n:
+            break
+        ch = s[pos]
+        if expect_node:
+            if ch == "(":
+                pos += 1
+                _skip_ws()
+                if pos < n and s[pos] == ")":
+                    pos += 1
+                    label = _read_label()
+                    if label:
+                        current["name"] = label
+                    current["length"] = _read_length()
+                    expect_node = False
+                    continue
+                child: Dict[str, Any] = {"name": "", "length": 0.0, "children": []}
+                current["children"].append(child)
+                stack.append(current)
+                current = child
+            elif ch in (")", ","):
+                expect_node = False
+            else:
+                current["name"] = _read_label()
+                current["length"] = _read_length()
+                expect_node = False
+        else:
+            if ch == ",":
+                if not stack:
+                    raise ValueError("Unexpected ',' outside parentheses in Newick string.")
+                pos += 1
+                sibling: Dict[str, Any] = {"name": "", "length": 0.0, "children": []}
+                stack[-1]["children"].append(sibling)
+                current = sibling
+                expect_node = True
+            elif ch == ")":
+                if not stack:
+                    raise ValueError("Unmatched ')' in Newick string.")
+                pos += 1
+                current = stack.pop()
+                label = _read_label()
+                if label:
+                    current["name"] = label
+                current["length"] = _read_length()
+                expect_node = False
+            else:
+                raise ValueError(f"Unexpected token {ch!r} at position {pos} in Newick string.")
+
+    if stack:
+        raise ValueError("Unmatched '(' in Newick string.")
+
+    if not root.get("name") and root.get("children"):
+        root["name"] = "root"
+    elif not root.get("name") and not root.get("children"):
+        root["name"] = "root"
+    return root
 
 
 def compute_tree_layout(root: Dict[str, Any]) -> Dict[str, Any]:
-    """Assign cumulative X distances and leaf Y indices to a parsed Newick tree."""
+    """Iteratively assign cumulative X distances and leaf Y indices to a parsed Newick tree."""
     leaves: List[str] = []
     leaf_counter = 0
+    max_dist = 0.0
 
-    def _assign(node: Dict[str, Any], parent_dist: float, is_root: bool = False) -> Tuple[float, float]:
-        nonlocal leaf_counter
-        own_len = 0.0 if is_root else float(node.get("length", 0.0))
-        effective_len = own_len if own_len > 0.0 else (0.0 if is_root else 0.05)
-        cum_x = round(parent_dist + effective_len, 5)
-        node["x_dist"] = cum_x
+    # Explicit stack frames: (node, parent_dist, is_root, children_processed)
+    stack: List[Tuple[Dict[str, Any], float, bool, bool]] = [(root, 0.0, True, False)]
+    while stack:
+        node, parent_dist, is_root, visited = stack.pop()
+        if not visited:
+            own_len = 0.0 if is_root else float(node.get("length", 0.0))
+            effective_len = own_len if own_len > 0.0 else (0.0 if is_root else 0.05)
+            cum_x = round(parent_dist + effective_len, 5)
+            node["x_dist"] = cum_x
+            if cum_x > max_dist:
+                max_dist = cum_x
 
-        children = node.get("children", [])
-        if not children:
-            y_pos = float(leaf_counter)
-            leaf_counter += 1
-            node["y_pos"] = y_pos
-            node["is_leaf"] = True
-            leaves.append(str(node.get("name", f"Leaf_{leaf_counter}")))
-            return y_pos, cum_x
+            children = node.get("children", [])
+            if not children:
+                y_pos = float(leaf_counter)
+                leaf_counter += 1
+                node["y_pos"] = y_pos
+                node["is_leaf"] = True
+                leaves.append(str(node.get("name", f"Leaf_{leaf_counter}")))
+            else:
+                stack.append((node, parent_dist, is_root, True))
+                for child in reversed(children):
+                    stack.append((child, cum_x, False, False))
+        else:
+            children = node.get("children", [])
+            y_pos = sum(float(child["y_pos"]) for child in children) / len(children)
+            node["y_pos"] = round(y_pos, 4)
+            node["is_leaf"] = False
 
-        child_ys: List[float] = []
-        max_x = cum_x
-        for child in children:
-            cy, cx = _assign(child, cum_x, is_root=False)
-            child_ys.append(cy)
-            if cx > max_x:
-                max_x = cx
-
-        y_pos = sum(child_ys) / len(child_ys)
-        node["y_pos"] = round(y_pos, 4)
-        node["is_leaf"] = False
-        return y_pos, max_x
-
-    _, max_dist = _assign(root, 0.0, is_root=True)
     return {
         "root": root,
         "leaves": leaves,
@@ -257,18 +418,24 @@ def render_tree_svg(
     leaf_idx_counter = 0
 
     def _resolve_subtree_color(node: Dict[str, Any]) -> str:
-        if node.get("is_leaf"):
-            leaf_name = str(node.get("name", ""))
-            if node_colors and leaf_name in node_colors:
-                return node_colors[leaf_name]
-            return "#0D9488"
-        children = node.get("children", [])
-        if children:
-            return _resolve_subtree_color(children[0])
+        cur = node
+        while not cur.get("is_leaf"):
+            children = cur.get("children", [])
+            if not children:
+                return "#0D9488"
+            cur = children[0]
+        leaf_name = str(cur.get("name", ""))
+        if node_colors and leaf_name in node_colors:
+            return node_colors[leaf_name]
         return "#0D9488"
 
-    def _draw_node(node: Dict[str, Any], depth: int = 0) -> None:
-        nonlocal leaf_idx_counter
+    edge_elements: List[str] = []
+    label_elements: List[str] = []
+    node_elements: List[str] = []
+
+    draw_stack: List[Tuple[Dict[str, Any], int]] = [(layout["root"], 0)]
+    while draw_stack:
+        node, depth = draw_stack.pop()
         nx = _scale_x(float(node["x_dist"]))
         ny = _scale_y(float(node["y_pos"]))
         children = node.get("children", [])
@@ -282,8 +449,9 @@ def render_tree_svg(
             c2x = round(nx + span_x * 0.52, 2)
             stroke_w = round(max(1.6, 2.6 - depth * 0.25), 2)
 
-            elements.append(
+            edge_elements.append(
                 f'<path class="tree-branch-edge" data-branch-color="{branch_hex}" '
+                f'data-nx="{nx}" data-ny="{ny}" data-cx="{cx}" data-cy="{cy}" '
                 f'd="M {nx} {ny} C {c1x} {ny}, {c2x} {cy}, {cx} {cy}" '
                 f'fill="none" stroke="{branch_hex}" stroke-opacity="0.72" '
                 f'stroke-width="{stroke_w}" stroke-linecap="round" />'
@@ -296,7 +464,7 @@ def render_tree_svg(
                 mid_y = round(cy - 9.5 if abs(cy - ny) < 8 else (ny + cy) * 0.5 - 6.0, 2)
                 lbl_text = f"{branch_len:.3f}"
                 pill_w = 38
-                elements.append(
+                label_elements.append(
                     f'<g class="tree-branch-label-group">'
                     f'<rect x="{mid_x - pill_w / 2:.1f}" y="{mid_y - 9.5:.1f}" width="{pill_w}" height="14" rx="4" '
                     f'fill="var(--bg-surface, #FFFFFF)" fill-opacity="0.90" '
@@ -306,7 +474,6 @@ def render_tree_svg(
                     f'font-family="IBM Plex Mono, monospace">{lbl_text}</text>'
                     f"</g>"
                 )
-            _draw_node(child, depth + 1)
 
         if node.get("is_leaf"):
             leaf_name = str(node.get("name", "Leaf"))
@@ -320,7 +487,7 @@ def render_tree_svg(
             )
             grad_ref = f"url(#{color_grad_id.get(color, 'treeNodeGrad0')})"
             leaf_idx_counter += 1
-            elements.append(
+            node_elements.append(
                 f'<g class="tree-leaf-node" data-seq-id="{escaped_full}" '
                 f'data-node-color="{color}" style="cursor:pointer;">'
                 f'<circle cx="{nx}" cy="{ny}" r="9.5" fill="{color}" fill-opacity="0.14" />'
@@ -331,14 +498,18 @@ def render_tree_svg(
                 f"</g>"
             )
         else:
-            elements.append(
+            node_elements.append(
                 f'<g class="tree-internal-node-group">'
                 f'<circle class="tree-internal-node" cx="{nx}" cy="{ny}" r="3.6" '
                 f'fill="var(--bg-surface, #FFFFFF)" stroke="var(--text-secondary, #787774)" stroke-width="1.5" />'
                 f"</g>"
             )
+            for child in reversed(children):
+                draw_stack.append((child, depth + 1))
 
-    _draw_node(layout["root"], 0)
+    elements.extend(edge_elements)
+    elements.extend(label_elements)
+    elements.extend(node_elements)
 
     # Evolutionary distance scale bar
     nice_unit = 0.1 if max_dist >= 0.25 else (0.05 if max_dist >= 0.1 else 0.02)
@@ -514,6 +685,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _derive_node_colors_from_pim(
+    seq_ids: List[str], matrix: List[List[float]]
+) -> Dict[str, str]:
+    """Derive DESIGN.md semantic node colors from off-diagonal max pairwise identity."""
+    colors: Dict[str, str] = {}
+    for i, sid in enumerate(seq_ids):
+        off_diag = [matrix[i][j] for j in range(len(seq_ids)) if j != i]
+        max_id = max(off_diag) if off_diag else 100.0
+        if max_id >= 40.0:
+            colors[sid] = "#0D9488"
+        elif max_id >= 25.0:
+            colors[sid] = "#4F46E5"
+        elif max_id >= 18.0:
+            colors[sid] = "#D97706"
+        else:
+            colors[sid] = "#E11D48"
+    return colors
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -521,15 +711,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.error("Newick tree file not found: %s", args.tree.name)
         return 1
 
-    newick_str = args.tree.read_text(encoding="utf-8")
-    tree_svg = render_tree_svg(newick_str)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        newick_str = args.tree.read_text(encoding="utf-8-sig").strip()
+        if not newick_str:
+            raise ValueError(f"Newick tree file '{args.tree.name}' is empty.")
+        parsed_tree = parse_newick(newick_str)
+        layout = compute_tree_layout(parsed_tree)
 
-    if args.output.suffix.lower() == ".svg":
-        args.output.write_text(tree_svg + "\n", encoding="utf-8")
-    else:
-        html_content = generate_matrix_and_tree_component_html(tree_svg)
-        args.output.write_text(html_content + "\n", encoding="utf-8")
+        node_colors: Optional[Dict[str, str]] = None
+        if args.pim is not None:
+            pim_data = parse_pim_file(args.pim)
+            assert pim_data is not None
+            aligned_matrix = validate_and_align_pim(pim_data, layout["leaves"])
+            node_colors = _derive_node_colors_from_pim(layout["leaves"], aligned_matrix)
+
+        tree_svg = render_tree_svg(newick_str, node_colors=node_colors)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        if args.output.suffix.lower() == ".svg":
+            args.output.write_text(tree_svg + "\n", encoding="utf-8")
+        else:
+            html_content = generate_matrix_and_tree_component_html(tree_svg)
+            args.output.write_text(html_content + "\n", encoding="utf-8")
+    except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        logger.error("Failed to generate matrix/tree visualization: %s", exc)
+        return 1
 
     try:
         rel_out = os.path.relpath(args.output, Path.cwd())

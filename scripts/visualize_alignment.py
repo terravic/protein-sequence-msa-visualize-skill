@@ -451,18 +451,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         logger.error("Metrics JSON file not found: %s", args.metrics.name)
         return 1
 
-    metrics_data = json.loads(args.metrics.read_text(encoding="utf-8"))
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    if args.output.suffix.lower() == ".svg":
-        svg_text = render_static_alignment_svg(
-            sequences=metrics_data["sequences"],
-            columns=metrics_data["columns"],
-            scheme=args.scheme,
-        )
-        args.output.write_text(svg_text, encoding="utf-8")
-    else:
-        html_fragment = generate_alignment_component_html()
-        args.output.write_text(html_fragment + "\n", encoding="utf-8")
+    try:
+        metrics_data = json.loads(args.metrics.read_text(encoding="utf-8-sig"))
+        if not isinstance(metrics_data, dict):
+            raise ValueError("Metrics JSON root must be an object.")
+        if args.output.suffix.lower() == ".svg":
+            sequences = metrics_data.get("sequences")
+            columns = metrics_data.get("columns")
+            if not isinstance(sequences, list) or not isinstance(columns, list):
+                raise ValueError("Metrics JSON must contain 'sequences' and 'columns' lists.")
+            svg_text = render_static_alignment_svg(
+                sequences=sequences,
+                columns=columns,
+                scheme=args.scheme,
+            )
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(svg_text, encoding="utf-8")
+        else:
+            html_fragment = generate_alignment_component_html()
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(html_fragment + "\n", encoding="utf-8")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        logger.error("Failed to generate alignment visualization: %s", exc)
+        return 1
 
     try:
         rel_out = os.path.relpath(args.output, Path.cwd())

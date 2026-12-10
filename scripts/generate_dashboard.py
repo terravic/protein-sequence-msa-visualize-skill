@@ -37,7 +37,11 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from scripts.msa_align import build_newick_from_pim, parse_fasta_records
+    from scripts.msa_align import (
+        MSAValidationError,
+        build_newick_from_pim,
+        parse_fasta_records,
+    )
     from scripts.visualize_alignment import (
         COLOR_PALETTES,
         KYTE_DOOLITTLE_SCORES,
@@ -49,10 +53,15 @@ try:
         parse_newick,
         parse_pim_file,
         render_tree_svg,
+        validate_and_align_pim,
     )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from msa_align import build_newick_from_pim, parse_fasta_records  # type: ignore
+    from msa_align import (  # type: ignore
+        MSAValidationError,
+        build_newick_from_pim,
+        parse_fasta_records,
+    )
     from visualize_alignment import (  # type: ignore
         COLOR_PALETTES,
         KYTE_DOOLITTLE_SCORES,
@@ -64,6 +73,7 @@ except ImportError:
         parse_newick,
         parse_pim_file,
         render_tree_svg,
+        validate_and_align_pim,
     )
 
 logging.basicConfig(
@@ -286,6 +296,7 @@ def compute_validation_telemetry(
     features: Dict[str, Any],
     alignment_path: Path,
     system_theme: str,
+    execution_mode: str = "live",
 ) -> List[Dict[str, str]]:
     """Build empirical workspace validation and provenance telemetry records."""
     num_seqs = int(summary.get("num_sequences", len(sequences)))
@@ -302,6 +313,16 @@ def compute_validation_telemetry(
         feat_state, feat_val = "nominal", "0 CONFIGURED"
 
     inv_state = "validated" if inv_cols > 0 else "warning"
+
+    if execution_mode == "mock":
+        prov_detail = f"Artifact {alignment_path.name} | Offline Deterministic Mock (no network call)"
+        prov_status = "MOCK"
+    elif execution_mode == "external":
+        prov_detail = f"Artifact {alignment_path.name} | Pre-computed Alignment Artifact"
+        prov_status = "EXTERNAL"
+    else:
+        prov_detail = f"Artifact {alignment_path.name} | EMBL-EBI Clustal Omega (1.0 QPS polite-http)"
+        prov_status = "NOMINAL"
 
     return [
         {
@@ -324,8 +345,8 @@ def compute_validation_telemetry(
         },
         {
             "check": "SOURCE_PROVENANCE",
-            "detail": f"Artifact {alignment_path.name} | EMBL-EBI Clustal Omega (1.0 QPS polite-http)",
-            "status": "NOMINAL",
+            "detail": prov_detail,
+            "status": prov_status,
             "severity": "nominal",
         },
         {
@@ -2131,7 +2152,7 @@ pre {
 
 def _build_dashboard_js() -> str:
     """Return client-side JS with 3-mode OS theme tracking, 3D/2D topology views, and SSE live updates."""
-    return """
+    return r"""
 (function() {
   const dataEl = document.getElementById("msa-data");
   if (!dataEl) return;
@@ -2165,21 +2186,43 @@ def _build_dashboard_js() -> str:
     resolvedTheme: "light",
     colorScheme: "Semantic",
     consensusThreshold: 0.80,
+    cellSize: 18,
     highlightCol: null,
     highlightSeqId: null,
     motifPattern: "",
     motifMatchedCols: new Set(),
     pimMetric: "global",
     cam3D: {
-      rotX: 0.30,
-      rotY: -0.46,
+      rotX: 0.32,
+      rotY: -0.44,
+      panX: 0,
+      panY: 0,
       zoom: 1.0,
+      dragMode: "orbit",
+      renderer: "svg",
+      webglReady: false,
       autoRotate: false,
       mode: "network",
       edgeThreshold: 15,
       isDragging: false
     },
     map2D: {
+      panX: 0,
+      panY: 0,
+      zoom: 1.0,
+      edgeThreshold: 14
+    },
+    chart: {
+      zoom: 1.0,
+      panRatio: 0.0
+    },
+    pim: {
+      panX: 0,
+      panY: 0,
+      zoom: 1.0
+    },
+    tree: {
+      style: "curved",
       panX: 0,
       panY: 0,
       zoom: 1.0
@@ -2194,12 +2237,68 @@ def _build_dashboard_js() -> str:
     rose: "#E11D48"
   };
 
+  const ALLOWED_SEVERITIES = {
+    validated: true,
+    nominal: true,
+    comparison: true,
+    warning: true,
+    critical: true
+  };
+
   function escapeHtml(val) {
     return String(val == null ? "" : val)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function sanitizeColor(val, fallback) {
+    const s = String(val == null ? "" : val).trim();
+    return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : (fallback || SEMANTIC_COLORS.teal);
+  }
+
+  function sanitizeSeverity(val) {
+    const s = String(val == null ? "nominal" : val).toLowerCase();
+    return ALLOWED_SEVERITIES[s] ? s : "nominal";
+  }
+
+  function safeNum(val, fallback) {
+    return (typeof val === "number" && Number.isFinite(val)) ? val : fallback;
+  }
+
+  function csvCell(val) {
+    const s = String(val == null ? "" : val);
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  function zoomLodLabel(zoom) {
+    if (zoom < 0.85) return "Overview";
+    if (zoom > 1.35) return "Detail";
+    return "Standard";
+  }
+
+  function positionFloatingTooltip(tooltipEl, stageEl, clientX, clientY) {
+    if (!tooltipEl || !stageEl) return;
+    const rect = stageEl.getBoundingClientRect();
+    let left = clientX - rect.left + 12;
+    let top = clientY - rect.top + 12;
+    const maxL = Math.max(8, rect.width - (tooltipEl.offsetWidth || 180) - 8);
+    const maxT = Math.max(8, rect.height - (tooltipEl.offsetHeight || 80) - 8);
+    left = Math.max(8, Math.min(maxL, left));
+    top = Math.max(8, Math.min(maxT, top));
+    tooltipEl.style.left = left.toFixed(0) + "px";
+    tooltipEl.style.top = top.toFixed(0) + "px";
+  }
+
+  function svgArcPath(cx, cy, r, a0, a1) {
+    const x0 = cx + Math.cos(a0) * r;
+    const y0 = cy + Math.sin(a0) * r;
+    const x1 = cx + Math.cos(a1) * r;
+    const y1 = cy + Math.sin(a1) * r;
+    const large = (a1 - a0) > Math.PI ? 1 : 0;
+    return "M " + x0.toFixed(1) + " " + y0.toFixed(1) + " A " + r.toFixed(1) + " " + r.toFixed(1) + " 0 " + large + " 1 " + x1.toFixed(1) + " " + y1.toFixed(1);
   }
 
   function hexToRgb(hex) {
@@ -2369,25 +2468,35 @@ def _build_dashboard_js() -> str:
       const tr = document.createElement("tr");
       tr.className = "input-profile-row" + (UIState.highlightSeqId === prof.id ? " active-seq-row" : "");
       tr.dataset.seqId = prof.id;
-      const c = prof.composition_pct;
-      const sevClass = "state-" + (prof.severity || "nominal");
+      const c = prof.composition_pct || {};
+      const ch = safeNum(c.hydrophobic, 0);
+      const cp = safeNum(c.polar, 0);
+      const cb = safeNum(c.basic, 0);
+      const ca = safeNum(c.acidic, 0);
+      const cs = safeNum(c.special, 0);
+      const gravy = safeNum(prof.gravy_hydropathy, 0);
+      const unalignedLen = safeNum(prof.unaligned_length, 0);
+      const alignedLen = safeNum(prof.aligned_length, 0);
+      const insertedGaps = safeNum(prof.inserted_gaps, 0);
+      const nodeColor = sanitizeColor(prof.node_color, SEMANTIC_COLORS.teal);
+      const sevClass = "state-" + sanitizeSeverity(prof.severity);
       tr.innerHTML =
-        "<td><span class='legend-swatch' style='background:" + escapeHtml(prof.node_color) + ";margin-right:7px;'></span><strong>[" + (idx + 1) + "] " + escapeHtml(prof.id) + "</strong></td>" +
-        "<td><span class='state-token " + sevClass + "'>" + escapeHtml(prof.category || "NOMINAL") + "</span></td>" +
-        "<td>" + prof.unaligned_length + " aa</td>" +
-        "<td>" + prof.aligned_length + " cols (+" + prof.inserted_gaps + " gaps)</td>" +
-        "<td>" + (prof.gravy_hydropathy >= 0 ? "+" : "") + prof.gravy_hydropathy.toFixed(3) + "</td>" +
+        "<td><span class=\"legend-swatch\" style=\"background:" + nodeColor + ";margin-right:7px;\"></span><strong>[" + (idx + 1) + "] " + escapeHtml(prof.id) + "</strong></td>" +
+        "<td><span class=\"state-token " + sevClass + "\">" + escapeHtml(prof.category || "NOMINAL") + "</span></td>" +
+        "<td>" + unalignedLen + " aa</td>" +
+        "<td>" + alignedLen + " cols (+" + insertedGaps + " gaps)</td>" +
+        "<td>" + (gravy >= 0 ? "+" : "") + gravy.toFixed(3) + "</td>" +
         "<td>" +
-          "<div class='comp-bar-stack' title='Hydrophobic: " + c.hydrophobic + "% | Polar: " + c.polar + "% | Basic: " + c.basic + "% | Acidic: " + c.acidic + "% | Special: " + c.special + "%'>" +
-            "<div style='width:" + c.hydrophobic + "%;background:" + SEMANTIC_COLORS.teal + ";'></div>" +
-            "<div style='width:" + c.polar + "%;background:" + SEMANTIC_COLORS.emerald + ";'></div>" +
-            "<div style='width:" + c.basic + "%;background:" + SEMANTIC_COLORS.indigo + ";'></div>" +
-            "<div style='width:" + c.acidic + "%;background:" + SEMANTIC_COLORS.rose + ";'></div>" +
-            "<div style='width:" + c.special + "%;background:" + SEMANTIC_COLORS.amber + ";'></div>" +
+          "<div class=\"comp-bar-stack\" title=\"Hydrophobic: " + ch + "% | Polar: " + cp + "% | Basic: " + cb + "% | Acidic: " + ca + "% | Special: " + cs + "%\">" +
+            "<div style=\"width:" + ch + "%;background:" + SEMANTIC_COLORS.teal + ";\"></div>" +
+            "<div style=\"width:" + cp + "%;background:" + SEMANTIC_COLORS.emerald + ";\"></div>" +
+            "<div style=\"width:" + cb + "%;background:" + SEMANTIC_COLORS.indigo + ";\"></div>" +
+            "<div style=\"width:" + ca + "%;background:" + SEMANTIC_COLORS.rose + ";\"></div>" +
+            "<div style=\"width:" + cs + "%;background:" + SEMANTIC_COLORS.amber + ";\"></div>" +
           "</div>" +
         "</td>" +
-        "<td style='color:var(--text-secondary);'>" +
-          "H:" + c.hydrophobic + "% P:" + c.polar + "% B:" + c.basic + "% A:" + c.acidic + "% S:" + c.special + "%" +
+        "<td style=\"color:var(--text-secondary);\">" +
+          "H:" + ch + "% P:" + cp + "% B:" + cb + "% A:" + ca + "% S:" + cs + "%" +
         "</td>";
       tr.addEventListener("click", function() {
         toggleSequenceHighlight(prof.id);
@@ -2396,7 +2505,17 @@ def _build_dashboard_js() -> str:
     });
   }
 
-  // 2. Quantitative 2D Positional Conservation & Entropy Coordinate Plot
+  // 2. Quantitative 2D Positional Conservation & Entropy Coordinate Plot (with Horizontal Zoom & Pan)
+  let chartWindow = { startIdx: 0, endIdx: 1, padL: 48, padR: 20, W: 1200 };
+
+  function updateChartHud() {
+    const hud = document.getElementById("chart-zoom-hud");
+    if (!hud) return;
+    const z = UIState.chart.zoom;
+    const tier = z <= 1.05 ? "Overview" : (z <= 2.5 ? "Region" : "Detail");
+    hud.textContent = z.toFixed(1) + "x · " + tier;
+  }
+
   function renderConservationCoordinatePlot() {
     const svg = document.getElementById("conservation-chart-svg");
     if (!svg || !MSA.columns || MSA.columns.length === 0) return;
@@ -2404,99 +2523,208 @@ def _build_dashboard_js() -> str:
     const tokens = getThemeTokens();
     const cols = MSA.columns;
     const W = 1200;
-    const H = 196;
+    const H = 224;
     const padL = 48;
     const padR = 20;
     const padT = 16;
-    const padB = 30;
+    const padB = 34;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const maxIdx = Math.max(1, cols.length - 1);
+    const totalSpan = Math.max(1, cols.length - 1);
+    const visibleSpan = Math.max(1, totalSpan / Math.max(1.0, UIState.chart.zoom));
+    const maxStart = Math.max(0, totalSpan - visibleSpan);
+    const startIdx = Math.max(0, Math.min(maxStart, UIState.chart.panRatio * maxStart));
+    const endIdx = Math.min(totalSpan, startIdx + visibleSpan);
+    chartWindow = { startIdx: startIdx, endIdx: endIdx, padL: padL, padR: padR, W: W };
 
+    const viewSpan = Math.max(1e-6, endIdx - startIdx);
     function xAt(idx) {
-      return padL + (idx / maxIdx) * plotW;
+      return padL + ((idx - startIdx) / viewSpan) * plotW;
     }
     function yAt(val) {
       return padT + (1.0 - Math.max(0, Math.min(1, val))) * plotH;
     }
 
     const parts = [];
-    // Quantitative horizontal & vertical coordinate gridlines (#E7E5E4 light / #292A30 dark)
+    parts.push('<defs><clipPath id="cons-chart-clip"><rect x="' + padL + '" y="' + (padT - 6) + '" width="' + plotW + '" height="' + (plotH + 12) + '" /></clipPath></defs>');
+
     [0.0, 0.25, 0.50, 0.75, 1.0].forEach(function(tick) {
       const y = yAt(tick).toFixed(1);
       parts.push('<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '" stroke="' + tokens.border + '" stroke-width="1" />');
       parts.push('<text x="' + (padL - 8) + '" y="' + (parseFloat(y) + 3.5).toFixed(1) + '" text-anchor="end" fill="' + tokens.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10">' + tick.toFixed(2) + '</text>');
     });
 
-    const xStep = cols.length > 120 ? 20 : 10;
-    for (let c = 0; c < cols.length; c++) {
+    const firstVis = Math.max(0, Math.floor(startIdx));
+    const lastVis = Math.min(cols.length - 1, Math.ceil(endIdx));
+    const visCount = Math.max(1, lastVis - firstVis + 1);
+    const xStep = visCount > 120 ? 20 : (visCount > 40 ? 10 : (visCount > 15 ? 5 : 1));
+    for (let c = firstVis; c <= lastVis; c++) {
       const pos = cols[c].position;
-      if (pos === 1 || pos % xStep === 0 || c === cols.length - 1) {
+      if (c === firstVis || pos % xStep === 0 || c === lastVis) {
         const x = xAt(c).toFixed(1);
         parts.push('<line x1="' + x + '" y1="' + padT + '" x2="' + x + '" y2="' + (H - padB) + '" stroke="' + tokens.border + '" stroke-width="1" />');
-        parts.push('<text x="' + x + '" y="' + (H - 10) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10">' + pos + '</text>');
+        parts.push('<text x="' + x + '" y="' + (H - 12) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10">' + pos + '</text>');
       }
     }
 
-    // Energetic Amber moderate conservation threshold line (0.45)
     const yThresh = yAt(0.45).toFixed(1);
     parts.push('<line x1="' + padL + '" y1="' + yThresh + '" x2="' + (W - padR) + '" y2="' + yThresh + '" stroke="' + SEMANTIC_COLORS.amber + '" stroke-width="1" stroke-dasharray="4 4" stroke-opacity="0.75" />');
 
-    // Primary Conservation Series (#0D9488 Vibrant Teal) + Comparison Normalized Entropy Series (#4F46E5 Vivid Indigo)
     const consPts = [];
-    const areaPts = [padL.toFixed(1) + "," + (H - padB).toFixed(1)];
+    const areaPts = [];
     const entPts = [];
     const log2_20 = 4.321928;
+    const cMin = Math.max(0, firstVis - 1);
+    const cMax = Math.min(cols.length - 1, lastVis + 1);
 
-    cols.forEach(function(col, idx) {
+    for (let idx = cMin; idx <= cMax; idx++) {
+      const col = cols[idx];
       const cx = xAt(idx).toFixed(1);
-      const cy = yAt(col.conservation_score).toFixed(1);
+      const cy = yAt(safeNum(col.conservation_score, 0)).toFixed(1);
+      if (areaPts.length === 0) areaPts.push(cx + "," + (H - padB).toFixed(1));
       consPts.push(cx + "," + cy);
       areaPts.push(cx + "," + cy);
-
-      const normEnt = Math.min(1.0, col.shannon_entropy / log2_20);
+      const normEnt = Math.min(1.0, safeNum(col.shannon_entropy, 0) / log2_20);
       entPts.push(cx + "," + yAt(normEnt).toFixed(1));
-    });
-    areaPts.push((W - padR).toFixed(1) + "," + (H - padB).toFixed(1));
+    }
+    if (cMax >= cMin) {
+      areaPts.push(xAt(cMax).toFixed(1) + "," + (H - padB).toFixed(1));
+    }
 
-    parts.push('<polygon points="' + areaPts.join(" ") + '" fill="' + hexToRgbaStr(SEMANTIC_COLORS.teal, tokens.isDark ? 0.16 : 0.11) + '" />');
+    parts.push('<g clip-path="url(#cons-chart-clip)">');
+    if (areaPts.length > 2) {
+      parts.push('<polygon points="' + areaPts.join(" ") + '" fill="' + hexToRgbaStr(SEMANTIC_COLORS.teal, tokens.isDark ? 0.16 : 0.11) + '" />');
+    }
     parts.push('<polyline fill="none" stroke="' + SEMANTIC_COLORS.indigo + '" stroke-opacity="0.65" stroke-width="1.35" points="' + entPts.join(" ") + '" />');
     parts.push('<polyline fill="none" stroke="' + SEMANTIC_COLORS.teal + '" stroke-width="1.9" points="' + consPts.join(" ") + '" />');
 
-    // Functional Emerald invariant site markers
-    cols.forEach(function(col, idx) {
+    for (let idx = cMin; idx <= cMax; idx++) {
+      const col = cols[idx];
       if (col.is_invariant) {
-        parts.push('<circle cx="' + xAt(idx).toFixed(1) + '" cy="' + yAt(col.conservation_score).toFixed(1) + '" r="3.4" fill="' + SEMANTIC_COLORS.emerald + '" stroke="' + tokens.bgSurface + '" stroke-width="1" />');
+        parts.push('<circle cx="' + xAt(idx).toFixed(1) + '" cy="' + yAt(safeNum(col.conservation_score, 0)).toFixed(1) + '" r="3.4" fill="' + SEMANTIC_COLORS.emerald + '" stroke="' + tokens.bgSurface + '" stroke-width="1" />');
       }
-    });
+    }
 
-    // Deep Rose mapped functional coordinate pins
     const mapped = (MSA.features && MSA.features.mapped_features) || [];
     mapped.forEach(function(feat) {
       if (feat.status === "mapped" && feat.alignment_column_index != null) {
         const fx = xAt(feat.alignment_column_index).toFixed(1);
-        const fy = yAt(feat.column_conservation || 1.0).toFixed(1);
+        const consVal = (typeof feat.column_conservation === "number" && Number.isFinite(feat.column_conservation)) ? feat.column_conservation : 1.0;
+        const fy = yAt(consVal).toFixed(1);
         parts.push('<line x1="' + fx + '" y1="' + padT + '" x2="' + fx + '" y2="' + (H - padB) + '" stroke="' + SEMANTIC_COLORS.rose + '" stroke-width="1.25" stroke-opacity="0.65" />');
         parts.push('<circle cx="' + fx + '" cy="' + fy + '" r="4.6" fill="' + SEMANTIC_COLORS.rose + '" stroke="' + tokens.bgSurface + '" stroke-width="1.5" />');
       }
     });
 
-    // Selected column cursor
     if (UIState.highlightCol !== null && UIState.highlightCol >= 0 && UIState.highlightCol < cols.length) {
       const hx = xAt(UIState.highlightCol).toFixed(1);
       parts.push('<line x1="' + hx + '" y1="' + padT + '" x2="' + hx + '" y2="' + (H - padB) + '" stroke="' + SEMANTIC_COLORS.amber + '" stroke-width="1.8" />');
     }
+    parts.push("</g>");
 
     svg.setAttribute("viewBox", "0 0 " + W + " " + H);
     svg.innerHTML = parts.join("");
+    updateChartHud();
+  }
 
-    svg.onclick = function(e) {
+  function initConservationChartControls() {
+    const svg = document.getElementById("conservation-chart-svg");
+    const stage = document.getElementById("conservation-chart-stage");
+    const tooltip = document.getElementById("conservation-chart-tooltip");
+    const zoomInBtn = document.getElementById("chart-zoom-in-btn");
+    const zoomOutBtn = document.getElementById("chart-zoom-out-btn");
+    const zoomFitBtn = document.getElementById("chart-zoom-fit-btn");
+    if (!svg) return;
+
+    function clientXToColIndex(clientX) {
       const rect = svg.getBoundingClientRect();
-      const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * W;
-      const ratio = (relX - padL) / plotW;
-      const colIdx = Math.round(Math.max(0, Math.min(1, ratio)) * maxIdx);
-      inspectColumn(colIdx, true);
-    };
+      const relX = ((clientX - rect.left) / Math.max(1, rect.width)) * chartWindow.W;
+      const plotW = chartWindow.W - chartWindow.padL - chartWindow.padR;
+      const ratio = Math.max(0, Math.min(1, (relX - chartWindow.padL) / Math.max(1, plotW)));
+      const idx = Math.round(chartWindow.startIdx + ratio * (chartWindow.endIdx - chartWindow.startIdx));
+      return Math.max(0, Math.min((MSA.columns || []).length - 1, idx));
+    }
+
+    function applyChartZoom(nextZoom, anchorRatio) {
+      const clamped = Math.max(1.0, Math.min(12.0, nextZoom));
+      const totalSpan = Math.max(1, (MSA.columns || []).length - 1);
+      const anchor = (typeof anchorRatio === "number") ? anchorRatio : 0.5;
+      const focalCol = chartWindow.startIdx + anchor * (chartWindow.endIdx - chartWindow.startIdx);
+      UIState.chart.zoom = clamped;
+      const nextSpan = totalSpan / clamped;
+      const maxStart = Math.max(0, totalSpan - nextSpan);
+      const nextStart = focalCol - anchor * nextSpan;
+      UIState.chart.panRatio = maxStart > 0 ? Math.max(0, Math.min(1, nextStart / maxStart)) : 0;
+      renderConservationCoordinatePlot();
+    }
+
+    let dragging = false;
+    let moved = false;
+    let dragStartX = 0;
+    let startPanRatio = 0;
+
+    svg.addEventListener("mousedown", function(e) {
+      dragging = true;
+      moved = false;
+      dragStartX = e.clientX;
+      startPanRatio = UIState.chart.panRatio;
+      if (stage) stage.classList.add("is-panning");
+    });
+
+    window.addEventListener("mousemove", function(e) {
+      if (!dragging || UIState.chart.zoom <= 1.01) return;
+      const dx = e.clientX - dragStartX;
+      if (Math.abs(dx) > 3) moved = true;
+      const rect = svg.getBoundingClientRect();
+      const deltaFrac = -dx / Math.max(1, rect.width);
+      const scalePan = 1.0 / Math.max(0.05, 1.0 - 1.0 / UIState.chart.zoom);
+      UIState.chart.panRatio = Math.max(0, Math.min(1, startPanRatio + deltaFrac * scalePan));
+      renderConservationCoordinatePlot();
+    });
+
+    window.addEventListener("mouseup", function() {
+      dragging = false;
+      if (stage) stage.classList.remove("is-panning");
+    });
+
+    svg.addEventListener("mousemove", function(e) {
+      if (!tooltip || !stage || !MSA.columns || MSA.columns.length === 0) return;
+      const idx = clientXToColIndex(e.clientX);
+      const col = MSA.columns[idx];
+      if (!col) return;
+      tooltip.innerHTML =
+        "<div class=\"tt-head\"><span>Col " + safeNum(col.position, idx + 1) + "</span><span>" + escapeHtml(col.consensus_aa) + "</span></div>" +
+        "<div class=\"tt-row\"><span>Conservation C</span><strong>" + safeNum(col.conservation_score, 0).toFixed(4) + "</strong></div>" +
+        "<div class=\"tt-row\"><span>Entropy H</span><strong>" + safeNum(col.shannon_entropy, 0).toFixed(4) + " bits</strong></div>" +
+        "<div class=\"tt-row\"><span>Gap Rate</span><strong>" + (safeNum(col.gap_rate, 0) * 100).toFixed(1) + "%</strong></div>";
+      tooltip.classList.remove("hidden");
+      positionFloatingTooltip(tooltip, stage, e.clientX, e.clientY);
+    });
+
+    svg.addEventListener("mouseleave", function() {
+      if (tooltip) tooltip.classList.add("hidden");
+    });
+
+    svg.addEventListener("click", function(e) {
+      if (moved) return;
+      inspectColumn(clientXToColIndex(e.clientX), true);
+    });
+
+    svg.addEventListener("wheel", function(e) {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      const anchor = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const factor = e.deltaY < 0 ? 1.25 : 0.8;
+      applyChartZoom(UIState.chart.zoom * factor, anchor);
+    }, { passive: false });
+
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { applyChartZoom(UIState.chart.zoom * 1.4, 0.5); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { applyChartZoom(UIState.chart.zoom / 1.4, 0.5); });
+    if (zoomFitBtn) zoomFitBtn.addEventListener("click", function() {
+      UIState.chart.zoom = 1.0;
+      UIState.chart.panRatio = 0.0;
+      renderConservationCoordinatePlot();
+    });
   }
 
   // 3. Multi-Track Sequence Alignment Viewer (Preserving Horizontal Scroll)
@@ -2563,8 +2791,8 @@ def _build_dashboard_js() -> str:
       labelRow.dataset.seqId = seqObj.id;
       labelRow.title = seqObj.description;
       labelRow.innerHTML =
-        "<span style='overflow:hidden;text-overflow:ellipsis;'><i class='legend-swatch' style='background:" + st.color + ";margin-right:6px;'></i>" + escapeHtml(seqObj.id) + "</span>" +
-        "<span style='color:var(--text-secondary);margin-left:6px;'>" + seqObj.unaligned_length + "aa</span>";
+        "<span style=\"overflow:hidden;text-overflow:ellipsis;\"><i class=\"legend-swatch\" style=\"background:" + sanitizeColor(st.color, SEMANTIC_COLORS.teal) + ";margin-right:6px;\"></i>" + escapeHtml(seqObj.id) + "</span>" +
+        "<span style=\"color:var(--text-secondary);margin-left:6px;\">" + safeNum(seqObj.unaligned_length, 0) + "aa</span>";
       labelRow.addEventListener("click", function() {
         toggleSequenceHighlight(seqObj.id);
       });
@@ -2634,8 +2862,8 @@ def _build_dashboard_js() -> str:
         return "<code>" + escapeHtml(s.id.split("|").pop()) + ":<strong>" + escapeHtml(s.aligned_sequence[colIdx]) + "</strong></code>";
       }).join(" | ");
       bodyEl.innerHTML =
-        "<div class='mono-inline' style='color:var(--text-primary);'>H = " + col.shannon_entropy.toFixed(4) + " bits | C = " + col.conservation_score.toFixed(4) + " | Gap Rate = " + (col.gap_rate * 100).toFixed(1) + "% | Counts: [" + escapeHtml(distParts) + "]</div>" +
-        "<div style='margin-top:5px;'>" + perSeqItems + "</div>";
+        "<div class=\"mono-inline\" style=\"color:var(--text-primary);\">H = " + safeNum(col.shannon_entropy, 0).toFixed(4) + " bits | C = " + safeNum(col.conservation_score, 0).toFixed(4) + " | Gap Rate = " + (safeNum(col.gap_rate, 0) * 100).toFixed(1) + "% | Counts: [" + escapeHtml(distParts) + "]</div>" +
+        "<div style=\"margin-top:5px;\">" + perSeqItems + "</div>";
     }
 
     renderAlignmentTracks();
@@ -2660,22 +2888,22 @@ def _build_dashboard_js() -> str:
     const prof = (MSA.input_profiles || []).find(function(p) { return p.id === seqId; });
     if (idx < 0) return;
 
-    const row = MSA.identity_matrices.coverage[idx] || MSA.identity_matrices.global[idx];
+    const row = MSA.identity_matrices.coverage[idx] || MSA.identity_matrices.global[idx] || [];
     const neighbors = [];
     for (let j = 0; j < row.length; j++) {
       if (j !== idx) {
-        neighbors.push({ id: MSA.identity_matrices.sequence_ids[j], pct: row[j] });
+        neighbors.push({ id: MSA.identity_matrices.sequence_ids[j], pct: safeNum(row[j], 0) });
       }
     }
     neighbors.sort(function(a, b) { return b.pct - a.pct; });
     const topStr = neighbors.map(function(n) {
-      return "<div class='mono-inline' style='display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--border-color);'><span>" + escapeHtml(n.id.split("|").pop()) + "</span><strong>" + n.pct.toFixed(1) + "%</strong></div>";
+      return "<div class=\"mono-inline\" style=\"display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid var(--border-color);\"><span>" + escapeHtml(String(n.id).split("|").pop()) + "</span><strong>" + n.pct.toFixed(1) + "%</strong></div>";
     }).join("");
 
     box.innerHTML =
-      "<div class='mono-inline' style='font-weight:600;color:var(--text-primary);'>" + escapeHtml(seqId) + "</div>" +
-      "<div class='mono-inline' style='font-size:0.73rem;color:var(--text-secondary);margin:4px 0 8px 0;'>Len: " + (prof ? prof.unaligned_length : "--") + "aa | GRAVY: " + (prof ? prof.gravy_hydropathy.toFixed(3) : "--") + "</div>" +
-      "<div style='font-size:0.72rem;font-weight:600;color:var(--text-secondary);margin-bottom:4px;'>COVERAGE IDENTITY RANKING</div>" +
+      "<div class=\"mono-inline\" style=\"font-weight:600;color:var(--text-primary);\">" + escapeHtml(seqId) + "</div>" +
+      "<div class=\"mono-inline\" style=\"font-size:0.73rem;color:var(--text-secondary);margin:4px 0 8px 0;\">Len: " + (prof ? safeNum(prof.unaligned_length, 0) : "--") + "aa | GRAVY: " + (prof ? safeNum(prof.gravy_hydropathy, 0).toFixed(3) : "--") + "</div>" +
+      "<div style=\"font-size:0.72rem;font-weight:600;color:var(--text-secondary);margin-bottom:4px;\">COVERAGE IDENTITY RANKING</div>" +
       topStr;
   }
 
@@ -2703,13 +2931,20 @@ def _build_dashboard_js() -> str:
     UIState.highlightSeqId = (UIState.highlightSeqId === seqId) ? null : seqId;
     renderInputProfiles();
     renderAlignmentTracks();
+    renderPimMatrix(UIState.pimMetric);
     updateSelectedNodePanel(UIState.highlightSeqId);
     updateTreeSelectionVisuals();
     request3DRedraw();
     request2DMapRedraw();
   }
 
-  // 5. Pairwise Identity Matrix (Smooth Surface -> Teal -> Indigo -> Rose Heatmap)
+  // 5. Pairwise Identity Matrix (Interactive Vector SVG Heatmap with Zoom & Pan)
+  function updatePimHud() {
+    const hud = document.getElementById("pim-zoom-hud");
+    if (!hud) return;
+    hud.textContent = Math.round(UIState.pim.zoom * 100) + "% · " + zoomLodLabel(UIState.pim.zoom);
+  }
+
   function renderPimScaleLegend() {
     const scaleEl = document.getElementById("pim-scale-bar");
     if (!scaleEl) return;
@@ -2718,29 +2953,29 @@ def _build_dashboard_js() -> str:
     for (let s = 0; s < steps; s++) {
       const pct = (s / (steps - 1)) * 100.0;
       const st = getHeatmapCellStyle(pct);
-      htmlStr += "<span class='pim-scale-seg' style='background-color:" + st.bg + ";'></span>";
+      htmlStr += "<span class=\"pim-scale-seg\" style=\"background-color:" + sanitizeColor(st.bg) + ";\"></span>";
     }
     scaleEl.innerHTML = htmlStr;
   }
 
   function renderPimMatrix(metricKey) {
     UIState.pimMetric = metricKey || UIState.pimMetric || "global";
-    const container = document.getElementById("pim-heatmap-container");
+    const svg = document.getElementById("pim-heatmap-svg");
     const consValEl = document.getElementById("pim-conservation-index-val");
     const meanValEl = document.getElementById("pim-active-mean-val");
     const tooltipEl = document.getElementById("pim-tooltip");
-    if (!container) return;
+    if (!svg || !MSA.identity_matrices) return;
 
     renderPimScaleLegend();
 
-    if (consValEl) {
-      consValEl.textContent = MSA.summary.conservation_index.toFixed(2) + "% (" + MSA.summary.invariant_columns + "/" + MSA.summary.alignment_length + ")";
+    if (consValEl && MSA.summary) {
+      consValEl.textContent = safeNum(MSA.summary.conservation_index, 0).toFixed(2) + "% (" + safeNum(MSA.summary.invariant_columns, 0) + "/" + safeNum(MSA.summary.alignment_length, 0) + ")";
     }
 
-    const ids = MSA.identity_matrices.sequence_ids;
-    let matrix = MSA.identity_matrices.global;
-    if (UIState.pimMetric === "coverage") matrix = MSA.identity_matrices.coverage;
-    else if (UIState.pimMetric === "overlap") matrix = MSA.identity_matrices.overlap;
+    const ids = MSA.identity_matrices.sequence_ids || [];
+    let matrix = MSA.identity_matrices.global || [];
+    if (UIState.pimMetric === "coverage") matrix = MSA.identity_matrices.coverage || matrix;
+    else if (UIState.pimMetric === "overlap") matrix = MSA.identity_matrices.overlap || matrix;
     else if (UIState.pimMetric === "external" && MSA.identity_matrices.external_pim) {
       matrix = MSA.identity_matrices.external_pim;
     }
@@ -2749,7 +2984,7 @@ def _build_dashboard_js() -> str:
     let offDiagCount = 0;
     for (let i = 0; i < ids.length; i++) {
       for (let j = 0; j < ids.length; j++) {
-        if (i !== j) {
+        if (i !== j && matrix[i] && typeof matrix[i][j] === "number" && Number.isFinite(matrix[i][j])) {
           offDiagSum += matrix[i][j];
           offDiagCount++;
         }
@@ -2760,49 +2995,154 @@ def _build_dashboard_js() -> str:
       meanValEl.textContent = meanPct.toFixed(2) + "%";
     }
 
-    let htmlStr = "<table class='pim-table'><thead><tr><th>Sequence</th>";
-    ids.forEach(function(id, idx) {
-      htmlStr += "<th title='" + escapeHtml(id) + "'>[" + (idx + 1) + "] " + escapeHtml(id.split("|").pop()) + "</th>";
-    });
-    htmlStr += "</tr></thead><tbody>";
+    const tokens = getThemeTokens();
+    const n = ids.length;
+    const W = 640;
+    const H = 360;
+    const padL = Math.min(180, Math.max(96, 130));
+    const padT = 62;
+    const padR = 16;
+    const padB = 34;
+    const availW = Math.max(120, W - padL - padR);
+    const availH = Math.max(120, H - padT - padB);
+    const tileSize = Math.max(10, Math.min(54, Math.min(availW / Math.max(1, n), availH / Math.max(1, n))));
+    const gridW = tileSize * n;
+    const gridH = tileSize * n;
+    const originX = padL + Math.max(0, (availW - gridW) * 0.5);
+    const originY = padT + Math.max(0, (availH - gridH) * 0.5);
 
-    for (let i = 0; i < ids.length; i++) {
-      htmlStr += "<tr><th style='text-align:left;' title='" + escapeHtml(ids[i]) + "'>[" + (i + 1) + "] " + escapeHtml(ids[i].split("|").pop()) + "</th>";
-      for (let j = 0; j < ids.length; j++) {
-        const val = matrix[i][j];
-        const cellStyle = getHeatmapCellStyle(val);
-        htmlStr += "<td class='pim-cell' data-row='" + i + "' data-col='" + j + "' style='background-color:" + cellStyle.bg + ";color:" + cellStyle.fg + ";'>" + val.toFixed(1) + "%</td>";
+    const cx = W / 2;
+    const cy = H / 2;
+    const tx = UIState.pim.panX;
+    const ty = UIState.pim.panY;
+    const k = UIState.pim.zoom;
+
+    const parts = [
+      '<g id="pim-world" transform="translate(' + (cx + tx).toFixed(1) + ',' + (cy + ty).toFixed(1) + ') scale(' + k.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')">'
+    ];
+
+    const lblFont = Math.max(7.5, Math.min(10.5, tileSize * 0.28)).toFixed(1);
+    const valFont = Math.max(7.5, Math.min(11.0, tileSize * 0.30)).toFixed(1);
+    const showCellText = (tileSize * k) >= 24;
+
+    for (let i = 0; i < n; i++) {
+      const shortName = String(ids[i]).split("|").pop();
+      const dispName = "[" + (i + 1) + "] " + (shortName.length > 14 ? shortName.slice(0, 13) + ".." : shortName);
+      const isRowSel = (UIState.highlightSeqId === ids[i]);
+      const rx = originX + i * tileSize + tileSize / 2;
+      const ry = originY + i * tileSize + tileSize / 2;
+
+      parts.push(
+        '<text x="' + (originX - 8).toFixed(1) + '" y="' + (ry + 3.5).toFixed(1) + '" text-anchor="end" ' +
+        'fill="' + (isRowSel ? SEMANTIC_COLORS.amber : tokens.textPrimary) + '" font-size="' + lblFont + '" ' +
+        'font-weight="' + (isRowSel ? "700" : "500") + '" font-family="IBM Plex Mono, monospace">' +
+        '<title>' + escapeHtml(ids[i]) + '</title>' + escapeHtml(dispName) + '</text>'
+      );
+      parts.push(
+        '<text x="' + rx.toFixed(1) + '" y="' + (originY - 8).toFixed(1) + '" text-anchor="start" ' +
+        'transform="rotate(-32 ' + rx.toFixed(1) + ' ' + (originY - 8).toFixed(1) + ')" ' +
+        'fill="' + (isRowSel ? SEMANTIC_COLORS.amber : tokens.textSecondary) + '" font-size="' + lblFont + '" ' +
+        'font-weight="' + (isRowSel ? "700" : "500") + '" font-family="IBM Plex Mono, monospace">' +
+        '<title>' + escapeHtml(ids[i]) + '</title>[' + (i + 1) + '] ' + escapeHtml(shortName.slice(0, 10)) + '</text>'
+      );
+
+      for (let j = 0; j < n; j++) {
+        const rawVal = (matrix[i] && typeof matrix[i][j] === "number" && Number.isFinite(matrix[i][j])) ? matrix[i][j] : 0.0;
+        const cellStyle = getHeatmapCellStyle(rawVal);
+        const x = originX + j * tileSize;
+        const y = originY + i * tileSize;
+        const selBorder = (UIState.highlightSeqId === ids[i] || UIState.highlightSeqId === ids[j]) ? SEMANTIC_COLORS.amber : tokens.border;
+        const selStrokeW = (UIState.highlightSeqId === ids[i] || UIState.highlightSeqId === ids[j]) ? "1.4" : "0.7";
+        parts.push(
+          '<g class="pim-tile-group" data-row="' + i + '" data-col="' + j + '">' +
+            '<title>' + escapeHtml(ids[i]) + ' vs ' + escapeHtml(ids[j]) + ': ' + rawVal.toFixed(2) + '%</title>' +
+            '<rect x="' + (x + 0.8).toFixed(1) + '" y="' + (y + 0.8).toFixed(1) + '" width="' + Math.max(2, tileSize - 1.6).toFixed(1) + '" height="' + Math.max(2, tileSize - 1.6).toFixed(1) + '" rx="3" fill="' + sanitizeColor(cellStyle.bg) + '" stroke="' + selBorder + '" stroke-width="' + selStrokeW + '" />' +
+            (showCellText ? '<text x="' + (x + tileSize / 2).toFixed(1) + '" y="' + (y + tileSize / 2 + 3.5).toFixed(1) + '" text-anchor="middle" fill="' + sanitizeColor(cellStyle.fg, "#1C1917") + '" font-size="' + valFont + '" font-weight="600" font-family="IBM Plex Mono, monospace">' + rawVal.toFixed(1) + '%</text>' : '') +
+          '</g>'
+        );
       }
-      htmlStr += "</tr>";
     }
-    htmlStr += "</tbody></table>";
-    container.innerHTML = htmlStr;
+    parts.push("</g>");
 
-    container.querySelectorAll(".pim-cell").forEach(function(cell) {
-      cell.addEventListener("mouseenter", function() {
-        const r = parseInt(cell.dataset.row, 10);
-        const c = parseInt(cell.dataset.col, 10);
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.innerHTML = parts.join("");
+    updatePimHud();
+
+    svg.querySelectorAll(".pim-tile-group").forEach(function(tile) {
+      tile.addEventListener("mouseenter", function() {
+        const r = parseInt(tile.getAttribute("data-row"), 10);
+        const c = parseInt(tile.getAttribute("data-col"), 10);
         const idA = ids[r];
         const idB = ids[c];
         const detail = (MSA.identity_matrices.pairwise_details || []).find(function(d) {
           return (d.seq_a === idA && d.seq_b === idB) || (d.seq_a === idB && d.seq_b === idA);
         });
         if (tooltipEl) {
+          const valRC = (matrix[r] && typeof matrix[r][c] === "number" && Number.isFinite(matrix[r][c])) ? matrix[r][c] : 0.0;
           if (r === c) {
-            tooltipEl.innerHTML = "<span class='mono-inline' style='color:var(--text-primary);'>" + escapeHtml(idA) + " (Self Identity)</span> - 100.0% across " + MSA.sequences[r].unaligned_length + " residues.";
+            const seqLen = (MSA.sequences && MSA.sequences[r]) ? safeNum(MSA.sequences[r].unaligned_length, 0) : 0;
+            tooltipEl.innerHTML = "<span class=\"mono-inline\" style=\"color:var(--text-primary);\">" + escapeHtml(idA) + " (Self Identity)</span> - 100.0% across " + seqLen + " residues.";
           } else if (detail) {
             tooltipEl.innerHTML =
-              "<span class='mono-inline' style='color:var(--text-primary);'><strong>" + escapeHtml(idA.split("|").pop()) + " &lt;-&gt; " + escapeHtml(idB.split("|").pop()) + "</strong></span> | " +
-              "<span class='mono-inline'>Matches: " + detail.matches + "aa | Global: " + detail.global_identity.toFixed(2) + "% | Coverage: " + detail.coverage_identity.toFixed(2) + "% | Overlap: " + detail.overlap_identity.toFixed(2) + "% | Term Gaps: " + detail.terminal_gaps + "</span>";
+              "<span class=\"mono-inline\" style=\"color:var(--text-primary);\"><strong>" + escapeHtml(String(idA).split("|").pop()) + " &lt;-&gt; " + escapeHtml(String(idB).split("|").pop()) + "</strong></span> | " +
+              "<span class=\"mono-inline\">Matches: " + safeNum(detail.matches, 0) + "aa | Global: " + safeNum(detail.global_identity, 0).toFixed(2) + "% | Coverage: " + safeNum(detail.coverage_identity, 0).toFixed(2) + "% | Overlap: " + safeNum(detail.overlap_identity, 0).toFixed(2) + "% | Term Gaps: " + safeNum(detail.terminal_gaps, 0) + "</span>";
           } else {
-            tooltipEl.innerHTML = "<span class='mono-inline'>" + escapeHtml(idA) + " vs " + escapeHtml(idB) + ": " + matrix[r][c].toFixed(2) + "%</span>";
+            tooltipEl.innerHTML = "<span class=\"mono-inline\">" + escapeHtml(idA) + " vs " + escapeHtml(idB) + ": " + valRC.toFixed(2) + "%</span>";
           }
         }
       });
-      cell.addEventListener("click", function() {
-        const r = parseInt(cell.dataset.row, 10);
-        toggleSequenceHighlight(ids[r]);
+      tile.addEventListener("click", function(ev) {
+        ev.stopPropagation();
+        const r = parseInt(tile.getAttribute("data-row"), 10);
+        if (ids[r]) toggleSequenceHighlight(ids[r]);
       });
+    });
+  }
+
+  function initPimControls() {
+    const svg = document.getElementById("pim-heatmap-svg");
+    const zoomInBtn = document.getElementById("pim-zoom-in-btn");
+    const zoomOutBtn = document.getElementById("pim-zoom-out-btn");
+    const zoomFitBtn = document.getElementById("pim-zoom-fit-btn");
+    if (!svg) return;
+
+    function setPimZoom(nextZoom) {
+      UIState.pim.zoom = Math.max(0.6, Math.min(3.5, nextZoom));
+      renderPimMatrix(UIState.pimMetric);
+    }
+
+    let dragging = false;
+    let sx = 0;
+    let sy = 0;
+    svg.addEventListener("mousedown", function(e) {
+      dragging = true;
+      sx = e.clientX;
+      sy = e.clientY;
+    });
+    window.addEventListener("mousemove", function(e) {
+      if (!dragging) return;
+      UIState.pim.panX += (e.clientX - sx);
+      UIState.pim.panY += (e.clientY - sy);
+      sx = e.clientX;
+      sy = e.clientY;
+      renderPimMatrix(UIState.pimMetric);
+    });
+    window.addEventListener("mouseup", function() {
+      dragging = false;
+    });
+    svg.addEventListener("wheel", function(e) {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.12 : 0.88;
+      setPimZoom(UIState.pim.zoom * factor);
+    }, { passive: false });
+
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { setPimZoom(UIState.pim.zoom * 1.2); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { setPimZoom(UIState.pim.zoom / 1.2); });
+    if (zoomFitBtn) zoomFitBtn.addEventListener("click", function() {
+      UIState.pim.zoom = 1.0;
+      UIState.pim.panX = 0;
+      UIState.pim.panY = 0;
+      renderPimMatrix(UIState.pimMetric);
     });
   }
 
@@ -2812,7 +3152,7 @@ def _build_dashboard_js() -> str:
     if (!gridEl) return;
     const mapped = (MSA.features && MSA.features.mapped_features) || [];
     if (mapped.length === 0) {
-      gridEl.innerHTML = "<div class='feature-cell' style='cursor:default;color:var(--text-secondary);'>No pre-configured functional coordinates loaded. Enter a 1-based unaligned residue position above to project it onto the MSA.</div>";
+      gridEl.innerHTML = "<div class=\"feature-cell\" style=\"cursor:default;color:var(--text-secondary);\">No pre-configured functional coordinates loaded. Enter a 1-based unaligned residue position above to project it onto the MSA.</div>";
       return;
     }
     gridEl.innerHTML = "";
@@ -2820,59 +3160,124 @@ def _build_dashboard_js() -> str:
       const cell = document.createElement("div");
       cell.className = "feature-cell";
       if (feat.status === "mapped") {
+        const consVal = safeNum(feat.column_conservation, 0);
         const stateStr = (feat.conservation_state || "mapped").toUpperCase();
         let stateCls = "state-nominal";
         if (feat.is_invariant) stateCls = "state-validated";
-        else if (feat.column_conservation < 0.45) stateCls = "state-critical";
-        else if (feat.column_conservation < 0.75) stateCls = "state-warning";
+        else if (consVal < 0.45) stateCls = "state-critical";
+        else if (consVal < 0.75) stateCls = "state-warning";
 
         const resList = Object.entries(feat.residues_across_msa || {}).map(function(kv) {
           return kv[0].split("|").pop() + ":" + kv[1];
         }).join("  ");
         cell.innerHTML =
-          "<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;'>" +
-            "<strong style='color:var(--text-primary);'>" + escapeHtml(feat.name) + "</strong>" +
-            "<span class='state-token " + stateCls + "'>" + escapeHtml(stateStr) + "</span>" +
+          "<div style=\"display:flex;justify-content:space-between;align-items:center;gap:8px;\">" +
+            "<strong style=\"color:var(--text-primary);\">" + escapeHtml(feat.name) + "</strong>" +
+            "<span class=\"state-token " + stateCls + "\">" + escapeHtml(stateStr) + "</span>" +
           "</div>" +
-          "<div class='mono-inline' style='font-size:0.77rem;margin-top:6px;color:var(--text-secondary);'>" +
-            "Unaligned Pos <strong style='color:var(--text-primary);'>" + feat.unaligned_position + " (" + escapeHtml(feat.reference_aa) + ")</strong> -&gt; " +
-            "Aligned Col <strong style='color:var(--text-primary);'>" + feat.alignment_column_position + "</strong> (" + (feat.column_conservation * 100).toFixed(1) + "%)" +
+          "<div class=\"mono-inline\" style=\"font-size:0.77rem;margin-top:6px;color:var(--text-secondary);\">" +
+            "Unaligned Pos <strong style=\"color:var(--text-primary);\">" + escapeHtml(feat.unaligned_position) + " (" + escapeHtml(feat.reference_aa) + ")</strong> -&gt; " +
+            "Aligned Col <strong style=\"color:var(--text-primary);\">" + safeNum(feat.alignment_column_position, 0) + "</strong> (" + (consVal * 100).toFixed(1) + "%)" +
           "</div>" +
-          "<div class='mono-inline' style='font-size:0.73rem;margin-top:6px;color:var(--text-secondary);'>" + escapeHtml(resList) + "</div>";
+          "<div class=\"mono-inline\" style=\"font-size:0.73rem;margin-top:6px;color:var(--text-secondary);\">" + escapeHtml(resList) + "</div>";
         cell.addEventListener("click", function() {
           inspectColumn(feat.alignment_column_index, true);
         });
       } else {
         cell.innerHTML =
-          "<div style='display:flex;justify-content:space-between;align-items:center;'>" +
-            "<strong style='color:var(--text-primary);'>" + escapeHtml(feat.name) + "</strong>" +
-            "<span class='state-token state-critical'>UNMAPPED</span>" +
+          "<div style=\"display:flex;justify-content:space-between;align-items:center;\">" +
+            "<strong style=\"color:var(--text-primary);\">" + escapeHtml(feat.name) + "</strong>" +
+            "<span class=\"state-token state-critical\">UNMAPPED</span>" +
           "</div>" +
-          "<div class='mono-inline' style='font-size:0.76rem;color:var(--viz-rose);margin-top:6px;'>" + escapeHtml(feat.error || "Position exceeds sequence bounds") + "</div>";
+          "<div class=\"mono-inline\" style=\"font-size:0.76rem;color:var(--viz-rose);margin-top:6px;\">" + escapeHtml(feat.error || "Position exceeds sequence bounds") + "</div>";
       }
       gridEl.appendChild(cell);
     });
   }
 
-  // 7. 3D Structural Data Diagram (Deterministic Software Perspective Projection)
+  // 7. 3D Structural Data Diagram (Shaded SVG 3D + Optional WebGL Backdrop, Orbit/Pan/Zoom)
   function init3DStructuralDiagram() {
     const svgViewport = document.getElementById("homology-3d-viewport");
-    const rendererBadge = document.getElementById("renderer-3d-mode-label");
+    const stageEl = document.getElementById("homology-3d-stage");
+    const glCanvas = document.getElementById("homology-3d-canvas");
+    const tooltipEl = document.getElementById("homology-3d-tooltip");
+    const zoomHud = document.getElementById("zoom-3d-hud");
+    const rendererBtn = document.getElementById("renderer-3d-mode-label");
     if (!svgViewport) return;
 
     const modeSelect = document.getElementById("view-3d-mode-select");
     const threshSlider = document.getElementById("edge-threshold-slider");
     const threshLabel = document.getElementById("edge-threshold-val");
+    const orbitBtn = document.getElementById("drag-3d-orbit-btn");
+    const panBtn = document.getElementById("drag-3d-pan-btn");
+    const zoomOutBtn = document.getElementById("zoom-3d-out-btn");
+    const zoomInBtn = document.getElementById("zoom-3d-in-btn");
     const autoRotBtn = document.getElementById("toggle-autorotate-btn");
     const resetViewBtn = document.getElementById("reset-3d-view-btn");
 
-    if (rendererBadge) {
-      rendererBadge.textContent = "SVG Software Projection";
+    const W = 640;
+    const H = 440;
+    let glCtx = null;
+    if (glCanvas && typeof glCanvas.getContext === "function") {
+      try {
+        glCtx = glCanvas.getContext("webgl") || glCanvas.getContext("experimental-webgl");
+      } catch (e) {
+        glCtx = null;
+      }
     }
+    UIState.cam3D.webglReady = Boolean(glCtx);
+    UIState.cam3D.renderer = glCtx ? "webgl" : "svg";
+
+    function updateRendererButton() {
+      if (!rendererBtn) return;
+      if (UIState.cam3D.renderer === "webgl" && UIState.cam3D.webglReady) {
+        rendererBtn.textContent = "WebGL 3D";
+        if (glCanvas) glCanvas.style.display = "block";
+      } else {
+        rendererBtn.textContent = "Shaded SVG 3D";
+        if (glCanvas) glCanvas.style.display = "none";
+      }
+    }
+
+    function updateDragModeButtons() {
+      const isOrbit = UIState.cam3D.dragMode === "orbit";
+      if (orbitBtn) {
+        orbitBtn.classList.toggle("active", isOrbit);
+        orbitBtn.setAttribute("aria-pressed", isOrbit ? "true" : "false");
+      }
+      if (panBtn) {
+        panBtn.classList.toggle("active", !isOrbit);
+        panBtn.setAttribute("aria-pressed", !isOrbit ? "true" : "false");
+      }
+    }
+
+    function update3DHud() {
+      if (zoomHud) {
+        zoomHud.textContent = Math.round(UIState.cam3D.zoom * 100) + "% · " + zoomLodLabel(UIState.cam3D.zoom);
+      }
+    }
+
+    function renderWebGLBackdrop(tokens) {
+      if (!glCtx || !glCanvas || UIState.cam3D.renderer !== "webgl") return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cw = Math.max(1, Math.round((glCanvas.clientWidth || W) * dpr));
+      const ch = Math.max(1, Math.round((glCanvas.clientHeight || H) * dpr));
+      if (glCanvas.width !== cw || glCanvas.height !== ch) {
+        glCanvas.width = cw;
+        glCanvas.height = ch;
+      }
+      glCtx.viewport(0, 0, cw, ch);
+      const bg = hexToRgb(tokens.bgSurface);
+      glCtx.clearColor(bg.r / 255.0, bg.g / 255.0, bg.b / 255.0, 1.0);
+      glCtx.clear(glCtx.COLOR_BUFFER_BIT);
+    }
+
+    updateRendererButton();
+    updateDragModeButtons();
 
     let animFrameId = null;
 
-    function project3D(x, y, z, width, height) {
+    function project3D(x, y, z) {
       const cosY = Math.cos(UIState.cam3D.rotY);
       const sinY = Math.sin(UIState.cam3D.rotY);
       const x1 = x * cosY - z * sinY;
@@ -2883,23 +3288,102 @@ def _build_dashboard_js() -> str:
       const y2 = y * cosX - z1 * sinX;
       const z2 = z1 * cosX + y * sinX;
 
-      const fov = 420.0 * UIState.cam3D.zoom;
-      const scale = fov / Math.max(80.0, 420.0 + z2);
+      const fov = 440.0 * UIState.cam3D.zoom;
+      const scale = fov / Math.max(90.0, 480.0 + z2);
       return {
-        sx: width / 2.0 + x1 * scale,
-        sy: height / 2.0 + y2 * scale,
+        sx: W / 2.0 + UIState.cam3D.panX + x1 * scale,
+        sy: H / 2.0 + UIState.cam3D.panY + y2 * scale,
         z: z2,
         scale: scale
       };
     }
 
+    function build3DGlyphSvg(nd, gradId, tokens) {
+      const sx = nd.sx;
+      const sy = nd.sy;
+      const r = nd.sr;
+      const hexC = sanitizeColor(nd.color, SEMANTIC_COLORS.teal);
+      const sev = sanitizeSeverity(nd.severity);
+      const lightC = interpolateHex(hexC, "#FFFFFF", 0.48);
+      const brightC = interpolateHex(hexC, "#FFFFFF", 0.24);
+      const deepC = interpolateHex(hexC, "#0D0E11", 0.26);
+      const shadowC = interpolateHex(hexC, "#0D0E11", 0.48);
+      const isSel = (UIState.highlightSeqId === nd.id);
+      const strokeEdge = isSel ? SEMANTIC_COLORS.amber : tokens.bgSurface;
+      const out = ['<g class="node-3d-glyph" data-seq-id="' + escapeHtml(nd.id) + '" data-severity="' + sev + '">'];
+
+      if (isSel) {
+        out.push('<circle class="node-reticle-spin" cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="' + (r + 9).toFixed(1) + '" fill="none" stroke="' + SEMANTIC_COLORS.amber + '" stroke-width="1.6" stroke-dasharray="5 3" />');
+      }
+
+      const comp = nd.composition_pct || {};
+      const compItems = [
+        [safeNum(comp.hydrophobic, 0), SEMANTIC_COLORS.teal],
+        [safeNum(comp.polar, 0), SEMANTIC_COLORS.emerald],
+        [safeNum(comp.basic, 0), SEMANTIC_COLORS.indigo],
+        [safeNum(comp.acidic, 0), SEMANTIC_COLORS.rose],
+        [safeNum(comp.special, 0), SEMANTIC_COLORS.amber]
+      ];
+      const compTot = compItems.reduce(function(acc, it) { return acc + it[0]; }, 0);
+      if (compTot > 0) {
+        const ringR = r + 4.8;
+        let ang = -Math.PI / 2.0;
+        const gap = 0.06;
+        compItems.forEach(function(it) {
+          const span = (it[0] / compTot) * (2.0 * Math.PI);
+          if (span > gap * 1.4) {
+            out.push('<path d="' + svgArcPath(sx, sy, ringR, ang + gap * 0.5, ang + span - gap * 0.5) + '" fill="none" stroke="' + it[1] + '" stroke-width="2.0" stroke-opacity="0.78" stroke-linecap="round" />');
+          }
+          ang += span;
+        });
+      }
+
+      if (sev === "validated") {
+        const rxO = r * 1.52;
+        const ryO = r * 0.50;
+        out.push('<ellipse cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" rx="' + rxO.toFixed(1) + '" ry="' + ryO.toFixed(1) + '" fill="none" stroke="' + hexC + '" stroke-width="1.5" stroke-opacity="0.58" transform="rotate(-18 ' + sx.toFixed(1) + ' ' + sy.toFixed(1) + ')" />');
+        const top = [sx, sy - r * 1.12];
+        const bot = [sx, sy + r * 1.12];
+        const lft = [sx - r * 0.96, sy];
+        const rgt = [sx + r * 0.96, sy];
+        const mid = [sx - r * 0.14, sy - r * 0.08];
+        [[[top, lft, mid], lightC], [[top, mid, rgt], brightC], [[lft, bot, mid], hexC], [[mid, bot, rgt], deepC]].forEach(function(f) {
+          const pts = f[0].map(function(p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ");
+          out.push('<polygon points="' + pts + '" fill="' + f[1] + '" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "1.4" : "0.9") + '" stroke-linejoin="round" />');
+        });
+      } else if (sev === "comparison") {
+        const pts = [
+          [sx, sy - r * 1.1], [sx + r * 0.94, sy - r * 0.25], [sx + r * 0.94, sy + r * 0.25],
+          [sx, sy + r * 1.1], [sx - r * 0.94, sy + r * 0.25], [sx - r * 0.94, sy - r * 0.25]
+        ].map(function(p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ");
+        out.push('<polygon points="' + pts + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.2" : "1.4") + '" stroke-linejoin="round" />');
+      } else if (sev === "warning") {
+        const pts = [
+          [sx, sy - r * 1.1], [sx + r * 1.04, sy], [sx, sy + r * 1.1], [sx - r * 1.04, sy]
+        ].map(function(p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ");
+        out.push('<polygon points="' + pts + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.2" : "1.4") + '" stroke-linejoin="round" />');
+      } else if (sev === "critical") {
+        const sPts = [];
+        for (let k = 0; k < 12; k++) {
+          const a = -Math.PI / 2.0 + (k * Math.PI / 6.0);
+          const rad = (k % 2 === 0) ? (r * 1.14) : (r * 0.60);
+          sPts.push((sx + Math.cos(a) * rad).toFixed(1) + "," + (sy + Math.sin(a) * rad).toFixed(1));
+        }
+        out.push('<polygon points="' + sPts.join(" ") + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.2" : "1.3") + '" stroke-linejoin="round" />');
+      } else {
+        out.push('<circle cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.4" : "1.5") + '" />');
+        out.push('<path d="M ' + (sx - r * 0.88).toFixed(1) + ' ' + (sy + r * 0.14).toFixed(1) + ' Q ' + sx.toFixed(1) + ' ' + (sy - r * 0.54).toFixed(1) + ' ' + (sx + r * 0.88).toFixed(1) + ' ' + (sy - r * 0.12).toFixed(1) + '" fill="none" stroke="' + lightC + '" stroke-width="' + Math.max(1.8, r * 0.2).toFixed(1) + '" stroke-opacity="0.72" stroke-linecap="round" />');
+      }
+      out.push("</g>");
+      return out.join("");
+    }
+
     let projectedNodesCache = [];
 
     function renderFrame() {
-      const w = 640;
-      const h = 380;
       const tokens = getThemeTokens();
-      svgViewport.setAttribute("viewBox", "0 0 " + w + " " + h);
+      renderWebGLBackdrop(tokens);
+      svgViewport.setAttribute("viewBox", "0 0 " + W + " " + H);
 
       const svgEls = [];
       const nodes = MSA.nodes_3d || [];
@@ -2907,76 +3391,128 @@ def _build_dashboard_js() -> str:
 
       if (UIState.cam3D.mode === "network") {
         const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
+        const uniqueColors = [];
+        const gradMap = {};
+        nodes.forEach(function(nd) {
+          const c = sanitizeColor(nd.color, SEMANTIC_COLORS.teal);
+          if (!gradMap[c]) {
+            gradMap[c] = "dyn3dSphere" + uniqueColors.length;
+            uniqueColors.push(c);
+          }
+        });
+        const defs = ["<defs>"];
+        uniqueColors.forEach(function(hexC, idx) {
+          defs.push(
+            '<radialGradient id="dyn3dSphere' + idx + '" cx="32%" cy="28%" r="72%">' +
+              '<stop offset="0%" stop-color="' + interpolateHex(hexC, "#FFFFFF", 0.56) + '" />' +
+              '<stop offset="48%" stop-color="' + hexC + '" />' +
+              '<stop offset="100%" stop-color="' + interpolateHex(hexC, "#0D0E11", 0.40) + '" />' +
+            '</radialGradient>'
+          );
+        });
+
+        const floorY = nodes.reduce(function(m, nd) { return Math.max(m, safeNum(nd.y, 0)); }, 80.0) + 46.0;
         projectedNodesCache = nodes.map(function(nd) {
-          const p = project3D(nd.x, nd.y, nd.z, w, h);
+          const p = project3D(safeNum(nd.x, 0), safeNum(nd.y, 0), safeNum(nd.z, 0));
+          const fp = project3D(safeNum(nd.x, 0), floorY, safeNum(nd.z, 0));
           return {
             id: nd.id,
             label: nd.label,
-            length: nd.length,
-            color: nd.color,
+            length: safeNum(nd.length, 0),
+            color: sanitizeColor(nd.color, SEMANTIC_COLORS.teal),
+            category: nd.category || "NOMINAL",
+            severity: sanitizeSeverity(nd.severity),
+            gravy_hydropathy: safeNum(nd.gravy_hydropathy, 0),
+            max_pairwise_identity: safeNum(nd.max_pairwise_identity, 0),
+            composition_pct: nd.composition_pct || {},
             sx: p.sx,
             sy: p.sy,
+            fx: fp.sx,
+            fy: fp.sy,
             depth: p.z,
-            sr: Math.max(8, Math.round(12.5 * p.scale))
+            sr: Math.max(9.5, Math.min(26, Math.round(14.5 * p.scale)))
           };
         });
 
+        const edgeParts = [];
+        const badgeParts = [];
         for (let i = 0; i < n; i++) {
           for (let j = i + 1; j < n; j++) {
-            const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 0;
+            const ident = (mat[i] && typeof mat[i][j] === "number" && Number.isFinite(mat[i][j])) ? mat[i][j] : 0;
             if (ident < UIState.cam3D.edgeThreshold) continue;
-            const alpha = Math.min(0.78, Math.max(0.22, ident / 95.0));
-            const edgeColor = projectedNodesCache[j].color;
-            const strokeW = Math.max(1.1, ident / 24.0).toFixed(2);
-
-            svgEls.push(
-              '<line x1="' + projectedNodesCache[i].sx.toFixed(1) + '" y1="' + projectedNodesCache[i].sy.toFixed(1) +
-              '" x2="' + projectedNodesCache[j].sx.toFixed(1) + '" y2="' + projectedNodesCache[j].sy.toFixed(1) +
-              '" stroke="' + hexToRgbaStr(edgeColor, alpha) + '" stroke-width="' + strokeW + '" />'
+            const pI = projectedNodesCache[i];
+            const pJ = projectedNodesCache[j];
+            const egid = "dyn3dEdge_" + i + "_" + j;
+            defs.push(
+              '<linearGradient id="' + egid + '" gradientUnits="userSpaceOnUse" x1="' + pI.sx.toFixed(1) + '" y1="' + pI.sy.toFixed(1) + '" x2="' + pJ.sx.toFixed(1) + '" y2="' + pJ.sy.toFixed(1) + '">' +
+                '<stop offset="0%" stop-color="' + pI.color + '" />' +
+                '<stop offset="100%" stop-color="' + pJ.color + '" />' +
+              '</linearGradient>'
             );
-
-            const mx = (projectedNodesCache[i].sx + projectedNodesCache[j].sx) / 2.0;
-            const my = (projectedNodesCache[i].sy + projectedNodesCache[j].sy) / 2.0;
-            svgEls.push(
-              '<text x="' + (mx + 4).toFixed(1) + '" y="' + (my - 3).toFixed(1) +
-              '" fill="' + tokens.textSecondary + '" font-size="10" font-family="IBM Plex Mono, monospace">' +
-              ident.toFixed(1) + '%</text>'
-            );
+            const alpha = Math.min(0.84, Math.max(0.28, ident / 86.0));
+            const sw = Math.max(1.4, Math.min(4.4, 1.1 + ident / 20.0)).toFixed(2);
+            const mx = (pI.sx + pJ.sx) * 0.5;
+            const my = (pI.sy + pJ.sy) * 0.5 - 12.0;
+            const dCurve = "M " + pI.sx.toFixed(1) + " " + pI.sy.toFixed(1) + " Q " + mx.toFixed(1) + " " + my.toFixed(1) + " " + pJ.sx.toFixed(1) + " " + pJ.sy.toFixed(1);
+            edgeParts.push('<path class="edge-3d-ribbon" d="' + dCurve + '" fill="none" stroke="url(#' + egid + ')" stroke-opacity="' + alpha.toFixed(2) + '" stroke-width="' + sw + '" stroke-linecap="round" />');
+            if (UIState.cam3D.zoom >= 0.78 && ident >= 22.0) {
+              const bx = 0.25 * pI.sx + 0.50 * mx + 0.25 * pJ.sx;
+              const by = 0.25 * pI.sy + 0.50 * my + 0.25 * pJ.sy;
+              badgeParts.push(
+                '<g class="edge-3d-badge"><rect x="' + (bx - 20).toFixed(1) + '" y="' + (by - 8).toFixed(1) + '" width="40" height="16" rx="8" fill="' + tokens.bgSurface + '" fill-opacity="0.90" stroke="' + tokens.border + '" stroke-width="0.8" />' +
+                '<text x="' + bx.toFixed(1) + '" y="' + (by + 3).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textPrimary + '" font-size="9.5" font-weight="600" font-family="IBM Plex Mono, monospace">' + ident.toFixed(1) + '%</text></g>'
+              );
+            }
           }
         }
+        defs.push("</defs>");
+        svgEls.push(defs.join(""));
+
+        // Perspective polar floor ring
+        const ringPts = [];
+        for (let k = 0; k < 36; k++) {
+          const ang = (2.0 * Math.PI * k) / 36.0;
+          const rp = project3D(Math.cos(ang) * 150.0, floorY, Math.sin(ang) * 150.0);
+          ringPts.push(rp.sx.toFixed(1) + "," + rp.sy.toFixed(1));
+        }
+        svgEls.push('<polygon points="' + ringPts.join(" ") + '" fill="none" stroke="' + tokens.border + '" stroke-width="1" stroke-dasharray="4 4" stroke-opacity="0.65" />');
+        projectedNodesCache.forEach(function(nd) {
+          svgEls.push('<line x1="' + nd.sx.toFixed(1) + '" y1="' + (nd.sy + nd.sr + 3).toFixed(1) + '" x2="' + nd.fx.toFixed(1) + '" y2="' + nd.fy.toFixed(1) + '" stroke="' + tokens.border + '" stroke-width="0.9" stroke-dasharray="2 3" stroke-opacity="0.55" />');
+          svgEls.push('<ellipse cx="' + nd.fx.toFixed(1) + '" cy="' + nd.fy.toFixed(1) + '" rx="' + Math.max(7, nd.sr * 0.9).toFixed(1) + '" ry="' + Math.max(2.8, nd.sr * 0.32).toFixed(1) + '" fill="' + nd.color + '" fill-opacity="0.16" />');
+        });
+
+        svgEls.push(edgeParts.join(""));
+        svgEls.push(badgeParts.join(""));
 
         const sorted = projectedNodesCache.slice().sort(function(a, b) { return b.depth - a.depth; });
         sorted.forEach(function(nd) {
+          svgEls.push(build3DGlyphSvg(nd, gradMap[nd.color] || "dyn3dSphere0", tokens));
           const isSelected = (UIState.highlightSeqId === nd.id);
-          const strokeHex = isSelected ? SEMANTIC_COLORS.amber : tokens.bgSurface;
-          const strokeW = isSelected ? "3" : "2";
-          const fontW = isSelected ? "600" : "500";
-          svgEls.push(
-            '<circle cx="' + nd.sx.toFixed(1) + '" cy="' + nd.sy.toFixed(1) +
-            '" r="' + nd.sr + '" fill="' + nd.color + '" stroke="' + strokeHex +
-            '" stroke-width="' + strokeW + '" />'
-          );
-          svgEls.push(
-            '<text x="' + (nd.sx + nd.sr + 6).toFixed(1) + '" y="' + (nd.sy + 4).toFixed(1) +
-            '" fill="' + tokens.textPrimary + '" font-size="11.5" font-weight="' + fontW + '" font-family="IBM Plex Mono, monospace">' +
-            escapeHtml(nd.label) + ' (' + nd.length + 'aa)</text>'
-          );
+          if (UIState.cam3D.zoom >= 0.72 || isSelected) {
+            const labelTxt = UIState.cam3D.zoom > 1.35 ? (nd.label + " (" + nd.length + "aa)") : nd.label;
+            const pillW = Math.max(58, labelTxt.length * 6.5 + 16);
+            const lx = nd.sx + nd.sr + 8;
+            const ly = nd.sy - 10;
+            svgEls.push(
+              '<rect x="' + lx.toFixed(1) + '" y="' + ly.toFixed(1) + '" width="' + pillW.toFixed(1) + '" height="20" rx="5" fill="' + tokens.bgSurface + '" fill-opacity="0.92" stroke="' + (isSelected ? SEMANTIC_COLORS.amber : tokens.border) + '" stroke-width="1" />' +
+              '<text x="' + (lx + 8).toFixed(1) + '" y="' + (ly + 13.5).toFixed(1) + '" fill="' + tokens.textPrimary + '" font-size="10.5" font-weight="' + (isSelected ? "700" : "500") + '" font-family="IBM Plex Mono, monospace">' + escapeHtml(labelTxt) + '</text>'
+            );
+          }
         });
       } else {
-        // 3D Conservation Landscape Coordinate Plot (gridlines on coordinate axes)
         projectedNodesCache = [];
         const cols = MSA.columns || [];
         const seqs = MSA.sequences || [];
         const stateMap = getNodeStateMap();
 
         [-150, -75, 0, 75, 150].forEach(function(gx) {
-          const a = project3D(gx, 70, -90, w, h);
-          const b = project3D(gx, 70, 90, w, h);
+          const a = project3D(gx, 70, -90);
+          const b = project3D(gx, 70, 90);
           svgEls.push('<line x1="' + a.sx.toFixed(1) + '" y1="' + a.sy.toFixed(1) + '" x2="' + b.sx.toFixed(1) + '" y2="' + b.sy.toFixed(1) + '" stroke="' + tokens.border + '" stroke-width="1" />');
         });
         [-90, -45, 0, 45, 90].forEach(function(gz) {
-          const a = project3D(-160, 70, gz, w, h);
-          const b = project3D(160, 70, gz, w, h);
+          const a = project3D(-160, 70, gz);
+          const b = project3D(160, 70, gz);
           svgEls.push('<line x1="' + a.sx.toFixed(1) + '" y1="' + a.sy.toFixed(1) + '" x2="' + b.sx.toFixed(1) + '" y2="' + b.sy.toFixed(1) + '" stroke="' + tokens.border + '" stroke-width="1" />');
         });
 
@@ -2989,18 +3525,32 @@ def _build_dashboard_js() -> str:
           for (let cIdx = 0; cIdx < cols.length; cIdx += step) {
             const col = cols[cIdx];
             const xCoord = ((cIdx / Math.max(1, cols.length - 1)) - 0.5) * 310.0;
-            const yCoord = (0.5 - col.conservation_score) * 140.0;
-            const pt = project3D(xCoord, yCoord, zOffset, w, h);
+            const yCoord = (0.5 - safeNum(col.conservation_score, 0)) * 140.0;
+            const pt = project3D(xCoord, yCoord, zOffset);
             pts.push(pt.sx.toFixed(1) + "," + pt.sy.toFixed(1));
           }
           const strokeW = (UIState.highlightSeqId === seqId) ? "2.8" : "1.75";
           svgEls.push(
-            '<polyline fill="none" stroke="' + st.color + '" stroke-width="' + strokeW + '" points="' + pts.join(" ") + '" />'
+            '<polyline fill="none" stroke="' + sanitizeColor(st.color) + '" stroke-width="' + strokeW + '" points="' + pts.join(" ") + '" />'
           );
         }
       }
 
       svgViewport.innerHTML = svgEls.join("");
+      update3DHud();
+    }
+
+    function hitTest3DNode(clientX, clientY) {
+      const rect = svgViewport.getBoundingClientRect();
+      const mx = ((clientX - rect.left) / Math.max(1, rect.width)) * W;
+      const my = ((clientY - rect.top) / Math.max(1, rect.height)) * H;
+      for (let i = 0; i < projectedNodesCache.length; i++) {
+        const nd = projectedNodesCache[i];
+        const dx = mx - nd.sx;
+        const dy = my - nd.sy;
+        if (Math.sqrt(dx * dx + dy * dy) <= nd.sr + 8) return nd;
+      }
+      return null;
     }
 
     function tickAutoOrbit() {
@@ -3020,10 +3570,14 @@ def _build_dashboard_js() -> str:
     let lastX = 0;
     let lastY = 0;
     let dragMoved = false;
+    let activeDragMode = "orbit";
+
+    svgViewport.addEventListener("contextmenu", function(e) { e.preventDefault(); });
 
     svgViewport.addEventListener("mousedown", function(e) {
       UIState.cam3D.isDragging = true;
       dragMoved = false;
+      activeDragMode = (UIState.cam3D.dragMode === "pan" || e.shiftKey || e.button === 2) ? "pan" : "orbit";
       lastX = e.clientX;
       lastY = e.clientY;
     });
@@ -3035,8 +3589,13 @@ def _build_dashboard_js() -> str:
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragMoved = true;
       lastX = e.clientX;
       lastY = e.clientY;
-      UIState.cam3D.rotY += dx * 0.008;
-      UIState.cam3D.rotX = Math.max(-1.35, Math.min(1.35, UIState.cam3D.rotX + dy * 0.008));
+      if (activeDragMode === "pan") {
+        UIState.cam3D.panX += dx;
+        UIState.cam3D.panY += dy;
+      } else {
+        UIState.cam3D.rotY += dx * 0.008;
+        UIState.cam3D.rotX = Math.max(-1.35, Math.min(1.35, UIState.cam3D.rotX + dy * 0.008));
+      }
       renderFrame();
     });
 
@@ -3044,27 +3603,43 @@ def _build_dashboard_js() -> str:
       UIState.cam3D.isDragging = false;
     });
 
+    svgViewport.addEventListener("mousemove", function(e) {
+      if (!tooltipEl || !stageEl || UIState.cam3D.isDragging || UIState.cam3D.mode !== "network") {
+        if (tooltipEl) tooltipEl.classList.add("hidden");
+        return;
+      }
+      const hit = hitTest3DNode(e.clientX, e.clientY);
+      if (!hit) {
+        tooltipEl.classList.add("hidden");
+        return;
+      }
+      tooltipEl.innerHTML =
+        "<div class=\"tt-head\"><span>" + escapeHtml(hit.label) + "</span><span>" + escapeHtml(hit.category) + "</span></div>" +
+        "<div class=\"tt-row\"><span>ID</span><strong>" + escapeHtml(hit.id) + "</strong></div>" +
+        "<div class=\"tt-row\"><span>Length / GRAVY</span><strong>" + hit.length + "aa / " + hit.gravy_hydropathy.toFixed(2) + "</strong></div>" +
+        "<div class=\"tt-row\"><span>Max Identity</span><strong>" + hit.max_pairwise_identity.toFixed(1) + "%</strong></div>";
+      tooltipEl.classList.remove("hidden");
+      positionFloatingTooltip(tooltipEl, stageEl, e.clientX, e.clientY);
+    });
+
+    svgViewport.addEventListener("mouseleave", function() {
+      if (tooltipEl) tooltipEl.classList.add("hidden");
+    });
+
     svgViewport.addEventListener("click", function(e) {
       if (dragMoved || UIState.cam3D.mode !== "network") return;
-      const rect = svgViewport.getBoundingClientRect();
-      const mx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 640.0;
-      const my = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 380.0;
-      for (let i = 0; i < projectedNodesCache.length; i++) {
-        const nd = projectedNodesCache[i];
-        const dx = mx - nd.sx;
-        const dy = my - nd.sy;
-        if (Math.sqrt(dx * dx + dy * dy) <= nd.sr + 8) {
-          toggleSequenceHighlight(nd.id);
-          break;
-        }
-      }
+      const hit = hitTest3DNode(e.clientX, e.clientY);
+      if (hit) toggleSequenceHighlight(hit.id);
     });
+
+    function set3DZoom(nextZoom) {
+      UIState.cam3D.zoom = Math.max(0.55, Math.min(2.5, nextZoom));
+      renderFrame();
+    }
 
     svgViewport.addEventListener("wheel", function(e) {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.08 : 0.92;
-      UIState.cam3D.zoom = Math.max(0.55, Math.min(2.25, UIState.cam3D.zoom * factor));
-      renderFrame();
+      set3DZoom(UIState.cam3D.zoom * (e.deltaY < 0 ? 1.10 : 0.90));
     }, { passive: false });
 
     if (modeSelect) {
@@ -3080,6 +3655,31 @@ def _build_dashboard_js() -> str:
         renderFrame();
       });
     }
+    if (orbitBtn) {
+      orbitBtn.addEventListener("click", function() {
+        UIState.cam3D.dragMode = "orbit";
+        updateDragModeButtons();
+      });
+    }
+    if (panBtn) {
+      panBtn.addEventListener("click", function() {
+        UIState.cam3D.dragMode = "pan";
+        updateDragModeButtons();
+      });
+    }
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { set3DZoom(UIState.cam3D.zoom * 1.18); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { set3DZoom(UIState.cam3D.zoom / 1.18); });
+    if (rendererBtn) {
+      rendererBtn.addEventListener("click", function() {
+        if (UIState.cam3D.webglReady) {
+          UIState.cam3D.renderer = (UIState.cam3D.renderer === "webgl") ? "svg" : "webgl";
+        } else {
+          UIState.cam3D.renderer = "svg";
+        }
+        updateRendererButton();
+        renderFrame();
+      });
+    }
     if (autoRotBtn) {
       autoRotBtn.addEventListener("click", function() {
         UIState.cam3D.autoRotate = !UIState.cam3D.autoRotate;
@@ -3091,8 +3691,10 @@ def _build_dashboard_js() -> str:
     }
     if (resetViewBtn) {
       resetViewBtn.addEventListener("click", function() {
-        UIState.cam3D.rotX = 0.30;
-        UIState.cam3D.rotY = -0.46;
+        UIState.cam3D.rotX = 0.32;
+        UIState.cam3D.rotY = -0.44;
+        UIState.cam3D.panX = 0;
+        UIState.cam3D.panY = 0;
         UIState.cam3D.zoom = 1.0;
         renderFrame();
       });
@@ -3101,29 +3703,47 @@ def _build_dashboard_js() -> str:
     renderFrame();
   }
 
-  // 8. 2D Interactive Relationship Node Map (Deterministic Topology, Pan & Zoom)
+  // 8. 2D Interactive Relationship Node Map (Threshold Filter, Node Drag, Pan & Zoom)
   function init2DRelationshipNodeMap() {
     const svg = document.getElementById("relationship-node-map-svg");
+    const stageEl = document.getElementById("relationship-map-stage");
+    const tooltipEl = document.getElementById("relationship-map-tooltip");
+    const threshSlider = document.getElementById("map-2d-threshold-slider");
+    const threshVal = document.getElementById("map-2d-threshold-val");
+    const zoomInBtn = document.getElementById("zoom-2d-in-btn");
+    const zoomOutBtn = document.getElementById("zoom-2d-out-btn");
     const resetBtn = document.getElementById("reset-2d-map-btn");
+    const zoomHud = document.getElementById("zoom-2d-hud");
     if (!svg) return;
 
     const W = 540;
-    const H = 380;
+    const H = 440;
     let nodes2D = [];
+
+    function update2DHud() {
+      if (zoomHud) {
+        zoomHud.textContent = Math.round(UIState.map2D.zoom * 100) + "% · " + zoomLodLabel(UIState.map2D.zoom);
+      }
+    }
 
     function computeDeterministic2DLayout() {
       const states = MSA.node_states || [];
+      const profMap = {};
+      (MSA.input_profiles || []).forEach(function(p) { profMap[p.id] = p; });
       const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
       const n = states.length;
       nodes2D = states.map(function(st, i) {
         const angle = -Math.PI / 2 + (2.0 * Math.PI * i) / Math.max(1, n);
+        const prof = profMap[st.id] || {};
         return {
           id: st.id,
           label: st.short_name,
-          color: st.color,
-          category: st.category,
-          x: W / 2 + Math.cos(angle) * 116,
-          y: H / 2 + Math.sin(angle) * 106,
+          color: sanitizeColor(st.color, SEMANTIC_COLORS.teal),
+          category: st.category || "NOMINAL",
+          max_pairwise_identity: safeNum(st.max_pairwise_identity, 0),
+          composition_pct: prof.composition_pct || {},
+          x: W / 2 + Math.cos(angle) * 124,
+          y: H / 2 + Math.sin(angle) * 116,
           vx: 0,
           vy: 0
         };
@@ -3136,14 +3756,14 @@ def _build_dashboard_js() -> str:
             const dy = nodes2D[j].y - nodes2D[i].y;
             const dSq = dx * dx + dy * dy + 12.0;
             const d = Math.sqrt(dSq);
-            const rep = 3600.0 / dSq;
+            const rep = 3800.0 / dSq;
             nodes2D[i].vx -= (dx / d) * rep;
             nodes2D[i].vy -= (dy / d) * rep;
             nodes2D[j].vx += (dx / d) * rep;
             nodes2D[j].vy += (dy / d) * rep;
 
-            const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 18.0;
-            const target = Math.max(76.0, 210.0 - ident * 1.4);
+            const ident = (mat[i] && typeof mat[i][j] === "number" && Number.isFinite(mat[i][j])) ? mat[i][j] : 18.0;
+            const target = Math.max(78.0, 215.0 - ident * 1.4);
             const attr = (d - target) * 0.022;
             nodes2D[i].vx += (dx / d) * attr;
             nodes2D[i].vy += (dy / d) * attr;
@@ -3162,6 +3782,9 @@ def _build_dashboard_js() -> str:
 
     computeDeterministic2DLayout();
 
+    let draggedNode = null;
+    let nodeDragMoved = false;
+
     function drawMap() {
       const tokens = getThemeTokens();
       const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
@@ -3173,49 +3796,119 @@ def _build_dashboard_js() -> str:
       const cx = W / 2;
       const cy = H / 2;
 
-      const els = [
-        '<g transform="translate(' + (cx + tx).toFixed(1) + ',' + (cy + ty).toFixed(1) + ') scale(' + k.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')">'
-      ];
-
+      const defs = ["<defs>"];
+      const edgeEls = [];
       for (let i = 0; i < nodes2D.length; i++) {
         for (let j = i + 1; j < nodes2D.length; j++) {
-          const ident = (mat[i] && mat[i][j]) ? mat[i][j] : 0;
-          if (ident < 14.0) continue;
-          const alpha = Math.min(0.76, Math.max(0.18, ident / 92.0));
-          const strokeRgba = hexToRgbaStr(nodes2D[j].color, alpha);
-          const sw = Math.max(1.1, ident / 25.0).toFixed(2);
-          els.push('<line x1="' + nodes2D[i].x.toFixed(1) + '" y1="' + nodes2D[i].y.toFixed(1) + '" x2="' + nodes2D[j].x.toFixed(1) + '" y2="' + nodes2D[j].y.toFixed(1) + '" stroke="' + strokeRgba + '" stroke-width="' + sw + '" />');
-          const mx = (nodes2D[i].x + nodes2D[j].x) / 2;
-          const my = (nodes2D[i].y + nodes2D[j].y) / 2;
-          els.push('<text x="' + mx.toFixed(1) + '" y="' + (my - 4).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-size="9.5" font-family="IBM Plex Mono, monospace">' + ident.toFixed(1) + '%</text>');
+          const ident = (mat[i] && typeof mat[i][j] === "number" && Number.isFinite(mat[i][j])) ? mat[i][j] : 0;
+          if (ident < UIState.map2D.edgeThreshold) continue;
+          const nA = nodes2D[i];
+          const nB = nodes2D[j];
+          const egid = "map2dEdge_" + i + "_" + j;
+          defs.push(
+            '<linearGradient id="' + egid + '" gradientUnits="userSpaceOnUse" x1="' + nA.x.toFixed(1) + '" y1="' + nA.y.toFixed(1) + '" x2="' + nB.x.toFixed(1) + '" y2="' + nB.y.toFixed(1) + '">' +
+              '<stop offset="0%" stop-color="' + nA.color + '" />' +
+              '<stop offset="100%" stop-color="' + nB.color + '" />' +
+            '</linearGradient>'
+          );
+          const alpha = Math.min(0.82, Math.max(0.20, ident / 90.0));
+          const sw = Math.max(1.2, ident / 24.0).toFixed(2);
+          const mx = (nA.x + nB.x) / 2;
+          const my = (nA.y + nB.y) / 2 - 10;
+          const dCurve = "M " + nA.x.toFixed(1) + " " + nA.y.toFixed(1) + " Q " + mx.toFixed(1) + " " + my.toFixed(1) + " " + nB.x.toFixed(1) + " " + nB.y.toFixed(1);
+          edgeEls.push('<path d="' + dCurve + '" fill="none" stroke="url(#' + egid + ')" stroke-opacity="' + alpha.toFixed(2) + '" stroke-width="' + sw + '" stroke-linecap="round" />');
+          const bx = 0.25 * nA.x + 0.50 * mx + 0.25 * nB.x;
+          const by = 0.25 * nA.y + 0.50 * my + 0.25 * nB.y;
+          edgeEls.push('<text x="' + bx.toFixed(1) + '" y="' + (by - 4).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textSecondary + '" font-size="9.5" font-family="IBM Plex Mono, monospace">' + ident.toFixed(1) + '%</text>');
         }
       }
+      defs.push("</defs>");
 
-      nodes2D.forEach(function(nd) {
+      const els = [
+        defs.join(""),
+        '<g transform="translate(' + (cx + tx).toFixed(1) + ',' + (cy + ty).toFixed(1) + ') scale(' + k.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')">',
+        edgeEls.join("")
+      ];
+
+      nodes2D.forEach(function(nd, nIdx) {
         const isSel = (UIState.highlightSeqId === nd.id);
-        const r = isSel ? 13 : 10.5;
+        const r = isSel ? 13 : 11;
         const ring = isSel ? SEMANTIC_COLORS.amber : tokens.bgSurface;
+        const comp = nd.composition_pct || {};
+        const compItems = [
+          [safeNum(comp.hydrophobic, 0), SEMANTIC_COLORS.teal],
+          [safeNum(comp.polar, 0), SEMANTIC_COLORS.emerald],
+          [safeNum(comp.basic, 0), SEMANTIC_COLORS.indigo],
+          [safeNum(comp.acidic, 0), SEMANTIC_COLORS.rose],
+          [safeNum(comp.special, 0), SEMANTIC_COLORS.amber]
+        ];
+        const compTot = compItems.reduce(function(acc, it) { return acc + it[0]; }, 0);
+        let ringSvg = "";
+        if (compTot > 0) {
+          let ang = -Math.PI / 2;
+          compItems.forEach(function(it) {
+            const span = (it[0] / compTot) * (2.0 * Math.PI);
+            if (span > 0.1) {
+              ringSvg += '<path d="' + svgArcPath(nd.x, nd.y, r + 4, ang + 0.03, ang + span - 0.03) + '" fill="none" stroke="' + it[1] + '" stroke-width="2" stroke-opacity="0.80" stroke-linecap="round" />';
+            }
+            ang += span;
+          });
+        }
         els.push(
-          '<g class="rel-map-node" data-seq-id="' + escapeHtml(nd.id) + '" style="cursor:pointer;">' +
+          '<g class="rel-map-node" data-node-idx="' + nIdx + '" data-seq-id="' + escapeHtml(nd.id) + '" style="cursor:pointer;">' +
+            ringSvg +
             '<circle cx="' + nd.x.toFixed(1) + '" cy="' + nd.y.toFixed(1) + '" r="' + r + '" fill="' + nd.color + '" stroke="' + ring + '" stroke-width="' + (isSel ? 2.8 : 2) + '" />' +
-            '<text x="' + nd.x.toFixed(1) + '" y="' + (nd.y + r + 14).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textPrimary + '" font-size="11" font-weight="' + (isSel ? "600" : "500") + '" font-family="IBM Plex Mono, monospace">' + escapeHtml(nd.label) + '</text>' +
+            '<text x="' + nd.x.toFixed(1) + '" y="' + (nd.y + r + 16).toFixed(1) + '" text-anchor="middle" fill="' + tokens.textPrimary + '" font-size="11" font-weight="' + (isSel ? "600" : "500") + '" font-family="IBM Plex Mono, monospace">' + escapeHtml(nd.label) + '</text>' +
           '</g>'
         );
       });
 
       els.push("</g>");
       svg.innerHTML = els.join("");
+      update2DHud();
 
       svg.querySelectorAll(".rel-map-node").forEach(function(g) {
+        g.addEventListener("mousedown", function(ev) {
+          ev.stopPropagation();
+          const idx = parseInt(g.getAttribute("data-node-idx"), 10);
+          draggedNode = nodes2D[idx] || null;
+          nodeDragMoved = false;
+          sx = ev.clientX;
+          sy = ev.clientY;
+        });
+        g.addEventListener("mouseenter", function(ev) {
+          if (!tooltipEl || !stageEl) return;
+          const idx = parseInt(g.getAttribute("data-node-idx"), 10);
+          const nd = nodes2D[idx];
+          if (!nd) return;
+          tooltipEl.innerHTML =
+            "<div class=\"tt-head\"><span>" + escapeHtml(nd.label) + "</span><span>" + escapeHtml(nd.category) + "</span></div>" +
+            "<div class=\"tt-row\"><span>ID</span><strong>" + escapeHtml(nd.id) + "</strong></div>" +
+            "<div class=\"tt-row\"><span>Max Identity</span><strong>" + nd.max_pairwise_identity.toFixed(1) + "%</strong></div>";
+          tooltipEl.classList.remove("hidden");
+          positionFloatingTooltip(tooltipEl, stageEl, ev.clientX, ev.clientY);
+        });
+        g.addEventListener("mousemove", function(ev) {
+          if (tooltipEl && stageEl && !tooltipEl.classList.contains("hidden")) {
+            positionFloatingTooltip(tooltipEl, stageEl, ev.clientX, ev.clientY);
+          }
+        });
+        g.addEventListener("mouseleave", function() {
+          if (tooltipEl) tooltipEl.classList.add("hidden");
+        });
         g.addEventListener("click", function(ev) {
           ev.stopPropagation();
+          if (nodeDragMoved) return;
           const id = g.getAttribute("data-seq-id");
           if (id) toggleSequenceHighlight(id);
         });
       });
     }
 
-    request2DMapRedraw = drawMap;
+    request2DMapRedraw = function(recompute) {
+      if (recompute) computeDeterministic2DLayout();
+      drawMap();
+    };
 
     let panning = false;
     let sx = 0;
@@ -3227,6 +3920,20 @@ def _build_dashboard_js() -> str:
       sy = e.clientY;
     });
     window.addEventListener("mousemove", function(e) {
+      if (draggedNode) {
+        const dx = e.clientX - sx;
+        const dy = e.clientY - sy;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) nodeDragMoved = true;
+        const rect = svg.getBoundingClientRect();
+        const scaleX = W / Math.max(1, rect.width) / UIState.map2D.zoom;
+        const scaleY = H / Math.max(1, rect.height) / UIState.map2D.zoom;
+        draggedNode.x += dx * scaleX;
+        draggedNode.y += dy * scaleY;
+        sx = e.clientX;
+        sy = e.clientY;
+        drawMap();
+        return;
+      }
       if (!panning) return;
       UIState.map2D.panX += (e.clientX - sx);
       UIState.map2D.panY += (e.clientY - sy);
@@ -3236,24 +3943,140 @@ def _build_dashboard_js() -> str:
     });
     window.addEventListener("mouseup", function() {
       panning = false;
+      draggedNode = null;
     });
+
+    function set2DZoom(nextZoom) {
+      UIState.map2D.zoom = Math.max(0.55, Math.min(2.8, nextZoom));
+      drawMap();
+    }
+
     svg.addEventListener("wheel", function(e) {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.08 : 0.92;
-      UIState.map2D.zoom = Math.max(0.6, Math.min(2.4, UIState.map2D.zoom * factor));
-      drawMap();
+      set2DZoom(UIState.map2D.zoom * (e.deltaY < 0 ? 1.10 : 0.90));
     }, { passive: false });
 
+    if (threshSlider) {
+      threshSlider.addEventListener("input", function(e) {
+        UIState.map2D.edgeThreshold = parseInt(e.target.value, 10);
+        if (threshVal) threshVal.textContent = UIState.map2D.edgeThreshold + "%";
+        drawMap();
+      });
+    }
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { set2DZoom(UIState.map2D.zoom * 1.18); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { set2DZoom(UIState.map2D.zoom / 1.18); });
     if (resetBtn) {
       resetBtn.addEventListener("click", function() {
         UIState.map2D.panX = 0;
         UIState.map2D.panY = 0;
         UIState.map2D.zoom = 1.0;
+        computeDeterministic2DLayout();
         drawMap();
       });
     }
 
     drawMap();
+  }
+
+  // 9. Phylogenetic Guide Tree Controller (Branch Style Toggle, Zoom & Pan)
+  function initPhylotreeController() {
+    const svg = document.getElementById("phylotree-svg");
+    const world = document.getElementById("phylotree-world");
+    const styleSelect = document.getElementById("tree-style-select");
+    const zoomInBtn = document.getElementById("tree-zoom-in-btn");
+    const zoomOutBtn = document.getElementById("tree-zoom-out-btn");
+    const zoomFitBtn = document.getElementById("tree-zoom-fit-btn");
+    const zoomHud = document.getElementById("tree-zoom-hud");
+    if (!svg || !world) return;
+
+    function applyTreeTransform() {
+      const vb = (svg.getAttribute("viewBox") || "0 0 640 360").split(/\s+/).map(parseFloat);
+      const cx = (vb[2] || 640) * 0.5;
+      const cy = (vb[3] || 360) * 0.5;
+      const tx = UIState.tree.panX;
+      const ty = UIState.tree.panY;
+      const k = UIState.tree.zoom;
+      world.setAttribute(
+        "transform",
+        "translate(" + (cx + tx).toFixed(1) + "," + (cy + ty).toFixed(1) + ") scale(" + k.toFixed(3) + ") translate(" + (-cx).toFixed(1) + "," + (-cy).toFixed(1) + ")"
+      );
+      if (zoomHud) {
+        zoomHud.textContent = Math.round(k * 100) + "% · " + zoomLodLabel(k);
+      }
+    }
+
+    function applyTreeStyle(style) {
+      UIState.tree.style = (style === "orthogonal") ? "orthogonal" : "curved";
+      svg.querySelectorAll(".tree-branch-edge").forEach(function(pathEl) {
+        const nx = parseFloat(pathEl.getAttribute("data-nx"));
+        const ny = parseFloat(pathEl.getAttribute("data-ny"));
+        const cx = parseFloat(pathEl.getAttribute("data-cx"));
+        const cy = parseFloat(pathEl.getAttribute("data-cy"));
+        if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(cx) || !Number.isFinite(cy)) return;
+        if (UIState.tree.style === "orthogonal") {
+          pathEl.setAttribute("d", "M " + nx + " " + ny + " L " + nx + " " + cy + " L " + cx + " " + cy);
+        } else {
+          const spanX = cx - nx;
+          const c1x = (nx + spanX * 0.48).toFixed(2);
+          const c2x = (nx + spanX * 0.52).toFixed(2);
+          pathEl.setAttribute("d", "M " + nx + " " + ny + " C " + c1x + " " + ny + ", " + c2x + " " + cy + ", " + cx + " " + cy);
+        }
+      });
+    }
+
+    function setTreeZoom(nextZoom) {
+      UIState.tree.zoom = Math.max(0.55, Math.min(3.5, nextZoom));
+      applyTreeTransform();
+    }
+
+    let panning = false;
+    let sx = 0;
+    let sy = 0;
+    svg.addEventListener("mousedown", function(e) {
+      if (e.target.closest && e.target.closest(".tree-leaf-node")) return;
+      panning = true;
+      sx = e.clientX;
+      sy = e.clientY;
+    });
+    window.addEventListener("mousemove", function(e) {
+      if (!panning) return;
+      UIState.tree.panX += (e.clientX - sx);
+      UIState.tree.panY += (e.clientY - sy);
+      sx = e.clientX;
+      sy = e.clientY;
+      applyTreeTransform();
+    });
+    window.addEventListener("mouseup", function() {
+      panning = false;
+    });
+    svg.addEventListener("wheel", function(e) {
+      e.preventDefault();
+      setTreeZoom(UIState.tree.zoom * (e.deltaY < 0 ? 1.12 : 0.88));
+    }, { passive: false });
+    svg.addEventListener("dblclick", function() {
+      UIState.tree.zoom = 1.0;
+      UIState.tree.panX = 0;
+      UIState.tree.panY = 0;
+      applyTreeTransform();
+    });
+
+    if (styleSelect) {
+      styleSelect.addEventListener("change", function(e) {
+        applyTreeStyle(e.target.value);
+      });
+    }
+    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { setTreeZoom(UIState.tree.zoom * 1.2); });
+    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { setTreeZoom(UIState.tree.zoom / 1.2); });
+    if (zoomFitBtn) {
+      zoomFitBtn.addEventListener("click", function() {
+        UIState.tree.zoom = 1.0;
+        UIState.tree.panX = 0;
+        UIState.tree.panY = 0;
+        applyTreeTransform();
+      });
+    }
+
+    applyTreeTransform();
   }
 
   function rerenderThemeAwareVisuals() {
@@ -3276,17 +4099,22 @@ def _build_dashboard_js() -> str:
     renderFeatureMapper();
     updateSelectedNodePanel(UIState.highlightSeqId);
     request3DRedraw();
-    request2DMapRedraw();
+    request2DMapRedraw(true);
     window.scrollTo(0, prevScrollY);
   }
 
   function initLiveSseConnection() {
     const badgeEl = document.getElementById("runtime-stream-status");
-    let sseUrl = window.MSA_SSE_URL || null;
+    let sseUrl = null;
+    if (typeof window.MSA_SSE_URL === "string" && /^\/(?!\/)/.test(window.MSA_SSE_URL)) {
+      sseUrl = window.MSA_SSE_URL;
+    }
     try {
       const params = new URLSearchParams(window.location.search);
-      if (params.get("sse")) sseUrl = params.get("sse");
-      else if (params.get("live") === "1" && /^https?:/.test(window.location.protocol)) {
+      const reqSse = params.get("sse");
+      if (reqSse && /^\/(?!\/)/.test(reqSse)) {
+        sseUrl = reqSse;
+      } else if (params.get("live") === "1" && /^https?:/.test(window.location.protocol)) {
         sseUrl = "/events";
       }
     } catch (e) {}
@@ -3360,13 +4188,45 @@ def _build_dashboard_js() -> str:
 
   const fontSlider = document.getElementById("font-size-slider");
   const fontLabel = document.getElementById("font-size-val");
+  const msaZoomOutBtn = document.getElementById("msa-zoom-out-btn");
+  const msaZoomInBtn = document.getElementById("msa-zoom-in-btn");
+  const msaZoomFitBtn = document.getElementById("msa-zoom-fit-btn");
+  const alnSectionEl = document.getElementById("alignment-viewer-section");
+
+  function setAlignmentCellSize(nextPx) {
+    const px = Math.max(6, Math.min(32, Math.round(nextPx)));
+    UIState.cellSize = px;
+    document.documentElement.style.setProperty("--cell-size", px + "px");
+    document.documentElement.style.setProperty("--cell-font", Math.max(8, px - 6) + "px");
+    if (alnSectionEl) alnSectionEl.classList.toggle("msa-lod-overview", px <= 9);
+    if (fontSlider) fontSlider.value = String(px);
+    if (fontLabel) {
+      const lod = px <= 9 ? "Overview" : (px >= 24 ? "Detail" : "Standard");
+      fontLabel.textContent = px + "px · " + lod;
+    }
+  }
+
   if (fontSlider) {
     fontSlider.addEventListener("input", function(e) {
-      const px = parseInt(e.target.value, 10);
-      document.documentElement.style.setProperty("--cell-size", px + "px");
-      document.documentElement.style.setProperty("--cell-font", Math.max(10, px - 6) + "px");
-      if (fontLabel) fontLabel.textContent = px + "px";
+      setAlignmentCellSize(parseInt(e.target.value, 10));
     });
+  }
+  if (msaZoomOutBtn) msaZoomOutBtn.addEventListener("click", function() { setAlignmentCellSize(UIState.cellSize - 2); });
+  if (msaZoomInBtn) msaZoomInBtn.addEventListener("click", function() { setAlignmentCellSize(UIState.cellSize + 2); });
+  if (msaZoomFitBtn) {
+    msaZoomFitBtn.addEventListener("click", function() {
+      const colsLen = Math.max(1, (MSA.columns || []).length);
+      const vpW = scrollViewportEl ? scrollViewportEl.clientWidth : 900;
+      const fitPx = Math.floor(vpW / colsLen);
+      setAlignmentCellSize(fitPx >= 18 ? 18 : Math.max(6, fitPx));
+    });
+  }
+  if (scrollViewportEl) {
+    scrollViewportEl.addEventListener("wheel", function(e) {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      setAlignmentCellSize(UIState.cellSize + (e.deltaY < 0 ? 2 : -2));
+    }, { passive: false });
   }
 
   const jumpInput = document.getElementById("jump-position-input");
@@ -3514,7 +4374,7 @@ def _build_dashboard_js() -> str:
           lines.push(s.aligned_sequence.slice(i, i + 60));
         }
       });
-      downloadBlob("aligned_sequences.fa", lines.join("\\n") + "\\n", "text/plain;charset=utf-8");
+      downloadBlob("aligned_sequences.fa", lines.join("\n") + "\n", "text/plain;charset=utf-8");
     });
   }
 
@@ -3553,7 +4413,7 @@ def _build_dashboard_js() -> str:
         }
       });
       parts.push("</svg>");
-      downloadBlob("alignment_visualization.svg", parts.join("\\n"), "image/svg+xml;charset=utf-8");
+      downloadBlob("alignment_visualization.svg", parts.join("\n"), "image/svg+xml;charset=utf-8");
     });
   }
 
@@ -3566,11 +4426,14 @@ def _build_dashboard_js() -> str:
       if (metric === "coverage") mat = MSA.identity_matrices.coverage;
       else if (metric === "overlap") mat = MSA.identity_matrices.overlap;
       else if (metric === "external" && MSA.identity_matrices.external_pim) mat = MSA.identity_matrices.external_pim;
-      const rows = [["Sequence_ID"].concat(ids).join(",")];
+      const rows = [["Sequence_ID"].concat(ids).map(csvCell).join(",")];
       for (let i = 0; i < ids.length; i++) {
-        rows.push([ids[i]].concat(mat[i].map(function(v) { return v.toFixed(2); })).join(","));
+        const rowVals = (mat[i] || []).map(function(v) {
+          return csvCell(safeNum(v, 0).toFixed(2));
+        });
+        rows.push([csvCell(ids[i])].concat(rowVals).join(","));
       }
-      downloadBlob("pairwise_identity_" + metric + ".csv", rows.join("\\n") + "\\n", "text/csv;charset=utf-8");
+      downloadBlob("pairwise_identity_" + metric + ".csv", rows.join("\n") + "\n", "text/csv;charset=utf-8");
     });
   }
 
@@ -3588,12 +4451,15 @@ def _build_dashboard_js() -> str:
 
   // Initial Empirical Render
   renderInputProfiles();
+  initConservationChartControls();
   renderConservationCoordinatePlot();
   renderAlignmentTracks();
+  initPimControls();
   renderPimMatrix("global");
   renderFeatureMapper();
   init3DStructuralDiagram();
   init2DRelationshipNodeMap();
+  initPhylotreeController();
   initLiveSseConnection();
 
   window.MSA_DASHBOARD = {
@@ -3605,6 +4471,36 @@ def _build_dashboard_js() -> str:
 """.strip()
 
 
+def _validate_alignment_metrics_parity(
+    alignment_path: Path,
+    metrics_data: Dict[str, Any],
+) -> None:
+    """Verify aligned FASTA records match the sequences embedded in metrics.json."""
+    try:
+        aln_raw = alignment_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise MSAValidationError(
+            f"Aligned FASTA file '{alignment_path.name}' is not valid UTF-8: {exc}"
+        ) from exc
+    aln_records = parse_fasta_records(aln_raw)
+    metrics_seqs = metrics_data.get("sequences")
+    if not isinstance(metrics_seqs, list) or len(metrics_seqs) < 2:
+        raise MSAValidationError("Metrics JSON must contain at least 2 entries in 'sequences'.")
+    if len(aln_records) != len(metrics_seqs):
+        raise MSAValidationError(
+            f"Alignment/metrics mismatch: FASTA has {len(aln_records)} sequences while "
+            f"metrics JSON has {len(metrics_seqs)}."
+        )
+    for idx, ((fa_id, _, fa_seq), m_seq) in enumerate(zip(aln_records, metrics_seqs)):
+        m_id = str(m_seq.get("id", ""))
+        m_aligned = str(m_seq.get("aligned_sequence", "")).upper()
+        if fa_id != m_id or fa_seq.upper() != m_aligned:
+            raise MSAValidationError(
+                f"Alignment/metrics mismatch at record {idx + 1}: "
+                f"FASTA '{fa_id}' does not match metrics '{m_id}'."
+            )
+
+
 def compile_dashboard(
     alignment_path: Path,
     metrics_path: Path,
@@ -3612,6 +4508,7 @@ def compile_dashboard(
     pim_path: Optional[Path] = None,
     tree_path: Optional[Path] = None,
     title: str = "Multiple Sequence Alignment Analysis",
+    execution_mode: str = "live",
 ) -> Path:
     """Assemble standalone DESIGN.md-compliant dashboard.html from MSA artifacts."""
     if not alignment_path.is_file():
@@ -3619,24 +4516,56 @@ def compile_dashboard(
     if not metrics_path.is_file():
         raise FileNotFoundError(f"Metrics JSON file not found: {metrics_path}")
 
-    metrics_data: Dict[str, Any] = json.loads(
-        metrics_path.read_text(encoding="utf-8")
-    )
-    external_pim = parse_pim_file(pim_path)
-    if external_pim and "matrix" in external_pim:
-        metrics_data["identity_matrices"]["external_pim"] = external_pim["matrix"]
+    try:
+        metrics_data: Dict[str, Any] = json.loads(
+            metrics_path.read_text(encoding="utf-8-sig")
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MSAValidationError(
+            f"Invalid metrics JSON file '{metrics_path.name}': {exc}"
+        ) from exc
+    if not isinstance(metrics_data, dict):
+        raise MSAValidationError("Metrics JSON root must be an object.")
+    for req_key in ("summary", "sequences", "columns", "identity_matrices"):
+        if req_key not in metrics_data:
+            raise MSAValidationError(f"Metrics JSON missing required key '{req_key}'.")
+
+    _validate_alignment_metrics_parity(alignment_path, metrics_data)
+
+    target_seq_ids = [str(s) for s in metrics_data["identity_matrices"]["sequence_ids"]]
+    if pim_path is not None:
+        external_pim = parse_pim_file(pim_path)
+        assert external_pim is not None
+        metrics_data["identity_matrices"]["external_pim"] = validate_and_align_pim(
+            external_pim, target_seq_ids
+        )
     else:
         metrics_data["identity_matrices"]["external_pim"] = metrics_data[
             "identity_matrices"
         ]["coverage"]
 
-    if tree_path is not None and tree_path.is_file():
-        newick_str = tree_path.read_text(encoding="utf-8").strip()
+    if tree_path is not None:
+        if not tree_path.is_file():
+            raise FileNotFoundError(f"Newick tree file not found: {tree_path}")
+        try:
+            newick_str = tree_path.read_text(encoding="utf-8-sig").strip()
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"Newick tree file '{tree_path.name}' is not valid UTF-8: {exc}"
+            ) from exc
+        if not newick_str:
+            raise ValueError(f"Newick tree file '{tree_path.name}' is empty.")
+        parsed_tree = parse_newick(newick_str)
+        tree_layout = compute_tree_layout(parsed_tree)
+        if not tree_layout["leaves"]:
+            raise ValueError(f"Newick tree file '{tree_path.name}' contains no leaves.")
     else:
         newick_str = build_newick_from_pim(
-            metrics_data["identity_matrices"]["sequence_ids"],
+            target_seq_ids,
             metrics_data["identity_matrices"]["global"],
         ).strip()
+        parsed_tree = parse_newick(newick_str)
+        tree_layout = compute_tree_layout(parsed_tree)
 
     features_obj = metrics_data.get(
         "features",
@@ -3650,8 +4579,6 @@ def compile_dashboard(
     )
     node_color_map = {st["id"]: st["color"] for st in node_states}
 
-    parsed_tree = parse_newick(newick_str)
-    tree_layout = compute_tree_layout(parsed_tree)
     tree_svg = render_tree_svg(newick_str, node_colors=node_color_map)
     input_profiles = compute_input_sequence_profiles(
         metrics_data["sequences"], node_states=node_states
@@ -3668,6 +4595,7 @@ def compile_dashboard(
         features=features_obj,
         alignment_path=alignment_path,
         system_theme=system_theme,
+        execution_mode=execution_mode,
     )
 
     compact_columns = [
@@ -3688,6 +4616,7 @@ def compile_dashboard(
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     payload: Dict[str, Any] = {
         "title": title,
+        "execution_mode": execution_mode,
         "generated_at": generated_at,
         "system_theme": system_theme,
         "summary": metrics_data["summary"],
@@ -3739,7 +4668,21 @@ def compile_dashboard(
     )
 
     escaped_title = html.escape(title)
-    embedded_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    embedded_json = (
+        json.dumps(payload, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    header_provenance = (
+        "Offline Deterministic Mock (EMBL-EBI Clustal Omega schema)"
+        if execution_mode == "mock"
+        else (
+            "Pre-computed Alignment (EMBL-EBI Clustal Omega format)"
+            if execution_mode == "external"
+            else "EMBL-EBI Clustal Omega"
+        )
+    )
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en" data-theme="{system_theme}">
@@ -3758,7 +4701,7 @@ def compile_dashboard(
       <div class="header-brand">
         <h1 class="header-title">{escaped_title}</h1>
         <p class="header-meta">
-          <span>EMBL-EBI Clustal Omega</span>
+          <span>{html.escape(header_provenance)}</span>
           <span class="meta-divider">/</span>
           <span class="mono-inline">{summary["num_sequences"]} Sequences | {summary["alignment_length"]} Aligned Columns</span>
           <span class="meta-divider">/</span>
@@ -4113,6 +5056,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Custom dashboard title.",
     )
     parser.add_argument(
+        "--execution-mode",
+        type=str,
+        choices=("live", "mock", "external"),
+        default="live",
+        help="Provenance execution mode recorded in dashboard metadata.",
+    )
+    parser.add_argument(
         "-o",
         "--output",
         type=Path,
@@ -4133,9 +5083,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             pim_path=args.pim,
             tree_path=args.tree,
             title=args.title,
+            execution_mode=args.execution_mode,
         )
         return 0
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, MSAValidationError, ValueError, OSError) as exc:
         logger.error("%s", exc)
         return 1
     except Exception as exc:  # pragma: no cover
