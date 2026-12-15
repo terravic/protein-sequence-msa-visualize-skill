@@ -27,7 +27,6 @@ from collections import Counter
 import json
 import logging
 import math
-import os
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,15 +34,17 @@ from typing import Any, Dict, List, Optional, Tuple
 try:
     from scripts.msa_align import (
         MSAValidationError,
-        VALID_PROTEIN_ALPHABET,
+        format_rel_path,
         parse_fasta_records,
+        validate_protein_records,
     )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from msa_align import (  # type: ignore
         MSAValidationError,
-        VALID_PROTEIN_ALPHABET,
+        format_rel_path,
         parse_fasta_records,
+        validate_protein_records,
     )
 
 logging.basicConfig(
@@ -69,49 +70,18 @@ def validate_aligned_records(
     records: List[Tuple[str, str, str]]
 ) -> Tuple[int, int, List[Tuple[str, str, str]]]:
     """Verify >= 2 unique non-empty sequences with uniform aligned length L."""
-    if len(records) < 2:
-        raise MSAValidationError(
-            f"Aligned FASTA must contain at least 2 sequences; found {len(records)}."
-        )
-    normalized: List[Tuple[str, str, str]] = []
-    seen_ids: set[str] = set()
-    expected_len = len(records[0][2])
-    if expected_len == 0:
-        raise MSAValidationError("Aligned sequences cannot have length 0.")
-
-    for seq_id, desc, seq in records:
-        if seq_id in seen_ids:
-            raise MSAValidationError(
-                f"Duplicate sequence identifier '{seq_id}' found in aligned FASTA."
-            )
-        seen_ids.add(seq_id)
-        if len(seq) != expected_len:
-            raise MSAValidationError(
-                f"Alignment length mismatch: sequence '{seq_id}' has length {len(seq)}, "
-                f"expected {expected_len} (matching '{records[0][0]}')."
-            )
-        upper_seq = seq.upper()
-        invalid_chars = sorted(
-            {ch for ch in upper_seq if ch not in VALID_PROTEIN_ALPHABET}
-        )
-        if invalid_chars:
-            sample_bad = "".join(invalid_chars[:10])
-            raise MSAValidationError(
-                f"Aligned sequence '{seq_id}' contains invalid non-IUPAC character(s): {sample_bad!r}."
-            )
-        if all(ch in GAP_CHARS for ch in upper_seq):
-            raise MSAValidationError(
-                f"Aligned sequence '{seq_id}' contains only gap characters (unaligned length 0)."
-            )
-        normalized.append((seq_id, desc, upper_seq))
-
-    return len(normalized), expected_len, normalized
+    normalized = validate_protein_records(
+        records,
+        source_label="Aligned FASTA",
+        require_uniform_length=True,
+        gap_chars=GAP_CHARS,
+        gap_only_message="Aligned sequence '{seq_id}' contains only gap characters (unaligned length 0).",
+    )
+    return len(normalized), len(normalized[0][2]), normalized
 
 
 def _has_physicochemical_similarity(aa_counts: Counter[str], total_nongap: int) -> bool:
     """Return True if >= 50% of non-gap residues fall into a single biochemical class."""
-    if total_nongap <= 0:
-        return False
     for group_set in BIOCHEMICAL_GROUPS.values():
         group_count = sum(cnt for aa, cnt in aa_counts.items() if aa in group_set)
         if (group_count / total_nongap) >= 0.50:
@@ -123,22 +93,20 @@ def compute_column_metrics(
     aligned_records: List[Tuple[str, str, str]]
 ) -> Tuple[List[Dict[str, Any]], str, int]:
     """Compute per-column Shannon entropy, conservation, gap rate, and consensus."""
-    num_seqs = len(aligned_records)
-    align_len = len(aligned_records[0][2])
+    seqs = [seq for _, _, seq in aligned_records]
+    num_seqs = len(seqs)
+    gap_chars = GAP_CHARS
+    std_aas = STANDARD_AMINO_ACIDS
     columns: List[Dict[str, Any]] = []
     consensus_chars: List[str] = []
     invariant_count = 0
 
-    for col_idx in range(align_len):
-        col_chars = [seq[col_idx] for _, _, seq in aligned_records]
-        gap_count = sum(1 for c in col_chars if c in GAP_CHARS)
-        nongap_chars = [c for c in col_chars if c not in GAP_CHARS]
-        std_chars = [c for c in nongap_chars if c in STANDARD_AMINO_ACIDS]
-
-        aa_counts: Counter[str] = Counter(nongap_chars)
-        std_counts: Counter[str] = Counter(std_chars)
-        num_nongap = len(nongap_chars)
-        num_std = len(std_chars)
+    for col_idx, col in enumerate(zip(*seqs)):
+        aa_counts: Counter[str] = Counter(col)
+        gap_count = sum(aa_counts.pop(g, 0) for g in gap_chars)
+        num_nongap = num_seqs - gap_count
+        std_counts = [cnt for aa, cnt in aa_counts.items() if aa in std_aas]
+        num_std = sum(std_counts)
         gap_rate = round(gap_count / num_seqs, 4)
 
         if num_std == 0:
@@ -147,15 +115,15 @@ def compute_column_metrics(
             conservation = 0.0
         else:
             raw_h = 0.0
-            for count in std_counts.values():
-                if count > 0:
-                    p_a = count / num_std
-                    raw_h -= p_a * math.log2(p_a)
+            for count in std_counts:
+                p_a = count / num_std
+                raw_h -= p_a * math.log2(p_a)
             entropy = round(max(0.0, raw_h), 4)
             raw_cons = max(0.0, min(1.0, 1.0 - (raw_h / LOG2_20)))
             raw_conservation = round(raw_cons, 4)
             conservation = round(raw_cons * (1.0 - (gap_count / num_seqs)), 4)
 
+        sorted_aa = sorted(aa_counts.items())
         if num_nongap == 0:
             modal_aa = "-"
             modal_freq = 0.0
@@ -163,10 +131,8 @@ def compute_column_metrics(
             consensus_aa = "-"
             is_invariant = False
         else:
-            # Deterministic tie-breaking: highest count, then alphabetical residue
-            modal_aa, modal_count = sorted(
-                aa_counts.items(), key=lambda kv: (-kv[1], kv[0])
-            )[0]
+            # sorted_aa is alphabetical, so max() breaks count ties deterministically.
+            modal_aa, modal_count = max(sorted_aa, key=lambda kv: kv[1])
             modal_freq = round(modal_count / num_seqs, 4)
             nongap_modal_freq = round(modal_count / num_nongap, 4)
             is_invariant = (gap_count == 0) and (num_std == num_seqs) and (modal_count == num_seqs)
@@ -196,7 +162,7 @@ def compute_column_metrics(
                 "modal_frequency": modal_freq,
                 "nongap_modal_frequency": nongap_modal_freq,
                 "is_invariant": is_invariant,
-                "aa_counts": dict(sorted(aa_counts.items())),
+                "aa_counts": dict(sorted_aa),
             }
         )
 
@@ -232,9 +198,15 @@ def compute_identity_matrices(
     overlap_mat = [[0.0] * num_seqs for _ in range(num_seqs)]
     pairwise_details: List[Dict[str, Any]] = []
 
+    gap_chars = GAP_CHARS
+    denom_global = max(1, align_len)
     for i in range(num_seqs):
+        global_mat[i][i] = 100.0
+        coverage_mat[i][i] = 100.0
+        overlap_mat[i][i] = 100.0
         first_i, last_i, len_i = bounds[i]
-        for j in range(num_seqs):
+        seq_i = seqs[i]
+        for j in range(i + 1, num_seqs):
             first_j, last_j, len_j = bounds[j]
             matches = 0
             internal_gaps = 0
@@ -245,56 +217,43 @@ def compute_identity_matrices(
             if overlap_end >= overlap_start:
                 terminal_gaps = overlap_start + (align_len - 1 - overlap_end)
                 overlap_len = align_len - terminal_gaps
+                for ca, cb in zip(
+                    seq_i[overlap_start : overlap_end + 1],
+                    seqs[j][overlap_start : overlap_end + 1],
+                ):
+                    if ca in gap_chars or cb in gap_chars:
+                        internal_gaps += 1
+                    elif ca == cb:
+                        matches += 1
             else:
                 terminal_gaps = align_len
                 overlap_len = 0
 
-            for col in range(align_len):
-                ca = seqs[i][col]
-                cb = seqs[j][col]
-                a_gap = ca in GAP_CHARS
-                b_gap = cb in GAP_CHARS
-                if not a_gap and not b_gap and ca == cb:
-                    matches += 1
-                if overlap_start <= col <= overlap_end and (a_gap or b_gap):
-                    internal_gaps += 1
+            global_id = round(100.0 * matches / denom_global, 2)
+            min_len = min(len_i, len_j)
+            coverage_id = round(100.0 * matches / min_len, 2) if min_len > 0 else 0.0
+            overlap_id = (
+                round(100.0 * matches / overlap_len, 2) if overlap_len > 0 else 0.0
+            )
 
-            if i == j:
-                global_id = 100.0
-                coverage_id = 100.0
-                overlap_id = 100.0
-            else:
-                global_id = round(100.0 * matches / max(1, align_len), 2)
-                min_len = min(len_i, len_j)
-                coverage_id = (
-                    round(100.0 * matches / min_len, 2) if min_len > 0 else 0.0
-                )
-                overlap_id = (
-                    round(100.0 * matches / overlap_len, 2)
-                    if overlap_len > 0
-                    else 0.0
-                )
-
-            global_mat[i][j] = global_id
-            coverage_mat[i][j] = coverage_id
-            overlap_mat[i][j] = overlap_id
-
-            if i < j:
-                pairwise_details.append(
-                    {
-                        "seq_a": seq_ids[i],
-                        "seq_b": seq_ids[j],
-                        "matches": matches,
-                        "aligned_length": align_len,
-                        "min_unaligned_length": min(len_i, len_j),
-                        "overlap_length": overlap_len,
-                        "terminal_gaps": terminal_gaps,
-                        "internal_gaps": internal_gaps,
-                        "global_identity": global_id,
-                        "coverage_identity": coverage_id,
-                        "overlap_identity": overlap_id,
-                    }
-                )
+            global_mat[i][j] = global_mat[j][i] = global_id
+            coverage_mat[i][j] = coverage_mat[j][i] = coverage_id
+            overlap_mat[i][j] = overlap_mat[j][i] = overlap_id
+            pairwise_details.append(
+                {
+                    "seq_a": seq_ids[i],
+                    "seq_b": seq_ids[j],
+                    "matches": matches,
+                    "aligned_length": align_len,
+                    "min_unaligned_length": min_len,
+                    "overlap_length": overlap_len,
+                    "terminal_gaps": terminal_gaps,
+                    "internal_gaps": internal_gaps,
+                    "global_identity": global_id,
+                    "coverage_identity": coverage_id,
+                    "overlap_identity": overlap_id,
+                }
+            )
 
     return {
         "sequence_ids": seq_ids,
@@ -422,14 +381,16 @@ def project_functional_features(
         desc = str(feat.get("description", ""))
         pos = feat.get("position")
 
-        if isinstance(pos, bool) or not isinstance(pos, int) or pos < 1 or pos not in unaligned_to_col:
-            if isinstance(pos, bool) or not isinstance(pos, int):
-                err_msg = f"Invalid position {pos!r}: must be a positive integer."
-            else:
-                err_msg = (
-                    f"Position {pos} is out of bounds for reference '{ref_id}' "
-                    f"(unaligned length {unaligned_counter})."
-                )
+        if isinstance(pos, bool) or not isinstance(pos, int):
+            err_msg: Optional[str] = f"Invalid position {pos!r}: must be a positive integer."
+        elif pos not in unaligned_to_col:
+            err_msg = (
+                f"Position {pos} is out of bounds for reference '{ref_id}' "
+                f"(unaligned length {unaligned_counter})."
+            )
+        else:
+            err_msg = None
+        if err_msg is not None:
             mapped_list.append(
                 {
                     "name": name,
@@ -495,11 +456,10 @@ def analyze_alignment(
     output_json_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run full quantitative MSA analysis and return structured dictionary."""
-    if not alignment_path.is_file():
-        raise FileNotFoundError(f"Aligned FASTA file not found: {alignment_path}")
-
     try:
         raw_text = alignment_path.read_text(encoding="utf-8-sig")
+    except (FileNotFoundError, IsADirectoryError) as exc:
+        raise FileNotFoundError(f"Aligned FASTA file not found: {alignment_path}") from exc
     except UnicodeDecodeError as exc:
         raise MSAValidationError(
             f"Aligned FASTA file '{alignment_path.name}' is not valid UTF-8: {exc}"
@@ -515,27 +475,24 @@ def analyze_alignment(
     )
 
     pairwise = identity_matrices["pairwise_details"]
-    num_pairs = max(1, len(pairwise))
-    mean_global = round(
-        sum(p["global_identity"] for p in pairwise) / num_pairs, 2
-    )
-    mean_coverage = round(
-        sum(p["coverage_identity"] for p in pairwise) / num_pairs, 2
-    )
-    mean_overlap = round(
-        sum(p["overlap_identity"] for p in pairwise) / num_pairs, 2
-    )
-    mean_cons = round(
-        sum(c["conservation_score"] for c in columns) / max(1, align_len), 4
-    )
-    mean_gap = round(
-        sum(c["gap_rate"] for c in columns) / max(1, align_len), 4
-    )
-    cons_index_pct = round(100.0 * invariant_cols / max(1, align_len), 2)
+    num_pairs = len(pairwise)
+    sum_global = 0.0
+    sum_coverage = 0.0
+    sum_overlap = 0.0
+    for pair in pairwise:
+        sum_global += pair["global_identity"]
+        sum_coverage += pair["coverage_identity"]
+        sum_overlap += pair["overlap_identity"]
+    mean_global = round(sum_global / num_pairs, 2)
+    mean_coverage = round(sum_coverage / num_pairs, 2)
+    mean_overlap = round(sum_overlap / num_pairs, 2)
+    mean_cons = round(sum(c["conservation_score"] for c in columns) / align_len, 4)
+    mean_gap = round(sum(c["gap_rate"] for c in columns) / align_len, 4)
+    cons_index_pct = round(100.0 * invariant_cols / align_len, 2)
 
     sequences_meta = []
     for sid, desc, seq in aligned_records:
-        gaps = sum(1 for ch in seq if ch in GAP_CHARS)
+        gaps = seq.count("-") + seq.count(".") + seq.count(" ")
         sequences_meta.append(
             {
                 "id": sid,
@@ -553,7 +510,7 @@ def analyze_alignment(
             "alignment_length": align_len,
             "invariant_columns": invariant_cols,
             "conservation_index": cons_index_pct,
-            "conservation_index_ratio": round(invariant_cols / max(1, align_len), 4),
+            "conservation_index_ratio": round(invariant_cols / align_len, 4),
             "mean_conservation_score": mean_cons,
             "mean_gap_rate": mean_gap,
             "mean_global_identity": mean_global,
@@ -569,14 +526,10 @@ def analyze_alignment(
 
     if output_json_path is not None:
         output_json_path.parent.mkdir(parents=True, exist_ok=True)
-        output_json_path.write_text(
-            json.dumps(result, indent=2) + "\n", encoding="utf-8"
-        )
-        try:
-            rel_out = os.path.relpath(output_json_path, Path.cwd())
-        except ValueError:
-            rel_out = output_json_path.name
-        logger.info("Saved MSA analytical metrics to %s", rel_out)
+        with output_json_path.open("w", encoding="utf-8") as fh:
+            json.dump(result, fh, indent=2)
+            fh.write("\n")
+        logger.info("Saved MSA analytical metrics to %s", format_rel_path(output_json_path))
 
     return result
 

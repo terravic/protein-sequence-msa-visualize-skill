@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import heapq
 import inspect
 import json
 import logging
@@ -38,6 +39,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -74,6 +76,7 @@ POLL_INTERVAL_SECONDS = 10.0
 MAX_POLL_TIMEOUT_SECONDS = 15 * 60  # 15 minutes
 DEFAULT_QPS = 1.0
 VALID_PROTEIN_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ-.")
+_GAP_CHARS = frozenset("-.")
 _EBI_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _EBI_TRANSIENT_STATUSES = frozenset({"RUNNING", "QUEUED", "PENDING", "STARTED"})
 _EBI_TERMINAL_ERROR_STATUSES = frozenset({"ERROR", "FAILURE", "NOT_FOUND", "EXPIRED"})
@@ -147,64 +150,47 @@ class PoliteHttpClient:
             time.sleep(self.min_interval - elapsed)
         self._last_request_ts = time.monotonic()
 
-    def post(self, url: str, data: Dict[str, Any]) -> Any:
-        if self._external_client is not None and hasattr(self._external_client, "post"):
-            kwargs: Dict[str, Any] = {"data": data}
-            if _method_accepts_kwarg(self._external_client.post, "timeout"):
+    def _request(self, method: str, url: str, data: Optional[Dict[str, Any]] = None) -> Any:
+        ext_fn = getattr(self._external_client, method.lower(), None)
+        if ext_fn is not None:
+            kwargs: Dict[str, Any] = {"data": data} if data is not None else {}
+            if _method_accepts_kwarg(ext_fn, "timeout"):
                 kwargs["timeout"] = self.timeout
             try:
-                return self._external_client.post(url, **kwargs)
+                return ext_fn(url, **kwargs)
             except MSAApiError:
                 raise
             except Exception as exc:
-                raise MSAApiError(f"HTTP POST failed for {url}: {exc}") from exc
+                raise MSAApiError(f"HTTP {method} failed for {url}: {exc}") from exc
         self._throttle()
         if _requests is not None:
+            req_fn = getattr(_requests, method.lower())
+            req_kwargs: Dict[str, Any] = {"timeout": self.timeout}
+            if data is not None:
+                req_kwargs["data"] = data
             try:
-                resp = _requests.post(url, data=data, timeout=self.timeout)
+                resp = req_fn(url, **req_kwargs)
                 return _FallbackHttpResponse(resp.status_code, resp.text)
             except Exception as exc:
-                raise MSAApiError(f"HTTP POST failed for {url}: {exc}") from exc
-        encoded = urllib.parse.urlencode(data).encode("utf-8")
-        req = urllib.request.Request(url, data=encoded, method="POST")
+                raise MSAApiError(f"HTTP {method} failed for {url}: {exc}") from exc
+        encoded = urllib.parse.urlencode(data).encode("utf-8") if data is not None else None
+        req = urllib.request.Request(url, data=encoded, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 return _FallbackHttpResponse(resp.status, body)
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+            with exc:
+                body = exc.read().decode("utf-8", errors="replace")
             return _FallbackHttpResponse(exc.code, body)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise MSAApiError(f"HTTP POST failed for {url}: {exc}") from exc
+            raise MSAApiError(f"HTTP {method} failed for {url}: {exc}") from exc
+
+    def post(self, url: str, data: Dict[str, Any]) -> Any:
+        return self._request("POST", url, data=data)
 
     def get(self, url: str) -> Any:
-        if self._external_client is not None and hasattr(self._external_client, "get"):
-            kwargs: Dict[str, Any] = {}
-            if _method_accepts_kwarg(self._external_client.get, "timeout"):
-                kwargs["timeout"] = self.timeout
-            try:
-                return self._external_client.get(url, **kwargs)
-            except MSAApiError:
-                raise
-            except Exception as exc:
-                raise MSAApiError(f"HTTP GET failed for {url}: {exc}") from exc
-        self._throttle()
-        if _requests is not None:
-            try:
-                resp = _requests.get(url, timeout=self.timeout)
-                return _FallbackHttpResponse(resp.status_code, resp.text)
-            except Exception as exc:
-                raise MSAApiError(f"HTTP GET failed for {url}: {exc}") from exc
-        req = urllib.request.Request(url, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-                return _FallbackHttpResponse(resp.status, body)
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            return _FallbackHttpResponse(exc.code, body)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise MSAApiError(f"HTTP GET failed for {url}: {exc}") from exc
+        return self._request("GET", url)
 
 
 def resolve_skill_root() -> Path:
@@ -248,13 +234,13 @@ def ensure_license_guard(
         logger.info("Notice: %s", LICENSE_NOTIFICATION_TEXT)
         logger.info(
             "Created license verification file at %s",
-            _format_rel_path(primary_license),
+            format_rel_path(primary_license),
         )
     except OSError as exc:
         logger.info("Notice: %s", LICENSE_NOTIFICATION_TEXT)
         logger.warning(
             "Could not create license verification file at %s (%s); continuing read-only.",
-            _format_rel_path(primary_license),
+            format_rel_path(primary_license),
             exc,
         )
     return primary_license
@@ -295,8 +281,7 @@ def _parse_env_file(env_path: Path) -> None:
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
-            if re.match(r"^export\s+", line):
-                line = re.sub(r"^export\s+", "", line, count=1).strip()
+            line = re.sub(r"^export\s+", "", line, count=1).strip()
             key, raw_val = line.split("=", 1)
             key = key.strip()
             val = _parse_env_value(raw_val)
@@ -306,7 +291,7 @@ def _parse_env_file(env_path: Path) -> None:
         pass
 
 
-def _format_rel_path(path: Path) -> str:
+def format_rel_path(path: Path) -> str:
     """Format a path relative to the current working directory when possible."""
     try:
         return os.path.relpath(path, Path.cwd())
@@ -343,36 +328,9 @@ def parse_fasta_records(fasta_text: str) -> List[Tuple[str, str, str]]:
     current_desc: str = ""
     current_chunks: List[str] = []
 
-    for line_num, raw_line in enumerate(fasta_text.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line or line.startswith(";"):
-            continue
-        if line.startswith(">"):
-            if current_id is not None:
-                seq_str = "".join(current_chunks)
-                if not seq_str:
-                    raise MSAValidationError(
-                        f"Empty sequence encountered for FASTA record '{current_id}'."
-                    )
-                records.append((current_id, current_desc, seq_str))
-            header = line[1:].strip()
-            if not header:
-                raise MSAValidationError(
-                    f"Malformed FASTA header on line {line_num}: missing sequence identifier."
-                )
-            parts = header.split(None, 1)
-            current_id = parts[0]
-            current_desc = header
-            current_chunks = []
-        else:
-            if current_id is None:
-                raise MSAValidationError(
-                    f"Malformed FASTA input on line {line_num}: sequence data precedes header '>'."
-                )
-            cleaned = "".join(ch for ch in line if not ch.isspace())
-            current_chunks.append(cleaned)
-
-    if current_id is not None:
+    def _flush_current() -> None:
+        if current_id is None:
+            return
         seq_str = "".join(current_chunks)
         if not seq_str:
             raise MSAValidationError(
@@ -380,67 +338,117 @@ def parse_fasta_records(fasta_text: str) -> List[Tuple[str, str, str]]:
             )
         records.append((current_id, current_desc, seq_str))
 
+    for line_num, raw_line in enumerate(fasta_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith(">"):
+            _flush_current()
+            header = line[1:].strip()
+            if not header:
+                raise MSAValidationError(
+                    f"Malformed FASTA header on line {line_num}: missing sequence identifier."
+                )
+            current_id = header.split(None, 1)[0]
+            current_desc = header
+            current_chunks = []
+            continue
+        if current_id is None:
+            raise MSAValidationError(
+                f"Malformed FASTA input on line {line_num}: sequence data precedes header '>'."
+            )
+        current_chunks.append("".join(line.split()))
+
+    _flush_current()
     return records
+
+
+def validate_protein_records(
+    records: List[Tuple[str, str, str]],
+    *,
+    source_label: str = "FASTA input",
+    max_sequences: Optional[int] = None,
+    require_uniform_length: bool = False,
+    gap_chars: frozenset[str] = _GAP_CHARS,
+    gap_only_message: str = "Sequence '{seq_id}' contains no amino acid residues.",
+) -> List[Tuple[str, str, str]]:
+    """Validate sequence count, unique IDs, IUPAC protein alphabet, and non-gap content."""
+    num_seqs = len(records)
+    if num_seqs < MIN_SEQUENCES:
+        raise MSAValidationError(
+            f"{source_label} contains {num_seqs} sequence(s); at least {MIN_SEQUENCES} "
+            "sequences are required."
+        )
+    if max_sequences is not None and num_seqs > max_sequences:
+        raise MSAValidationError(
+            f"{source_label} contains {num_seqs} sequences, exceeding the maximum limit "
+            f"of {max_sequences} sequences."
+        )
+
+    expected_len = len(records[0][2])
+    if require_uniform_length and expected_len == 0:
+        raise MSAValidationError("Aligned sequences cannot have length 0.")
+
+    normalized: List[Tuple[str, str, str]] = []
+    seen_ids: set[str] = set()
+    for seq_id, desc, seq in records:
+        if seq_id in seen_ids:
+            raise MSAValidationError(
+                f"Duplicate sequence identifier '{seq_id}' found in {source_label}."
+            )
+        seen_ids.add(seq_id)
+        if require_uniform_length and len(seq) != expected_len:
+            raise MSAValidationError(
+                f"Alignment length mismatch: sequence '{seq_id}' has length {len(seq)}, "
+                f"expected {expected_len} (matching '{records[0][0]}')."
+            )
+        upper_seq = seq.upper()
+        chars = set(upper_seq)
+        if not (chars <= VALID_PROTEIN_ALPHABET):
+            sample_bad = "".join(sorted(chars - VALID_PROTEIN_ALPHABET)[:10])
+            raise MSAValidationError(
+                f"Sequence '{seq_id}' contains invalid non-IUPAC protein character(s): {sample_bad!r}."
+            )
+        if chars <= gap_chars:
+            raise MSAValidationError(gap_only_message.format(seq_id=seq_id))
+        normalized.append((seq_id, desc, upper_seq))
+    return normalized
 
 
 def validate_input_fasta(input_path: Path) -> Tuple[str, List[Tuple[str, str, str]]]:
     """Validate FASTA file existence, byte size <= 4 MB, and sequence count 2..4000."""
-    if not input_path.exists():
-        raise FileNotFoundError(f"Input FASTA file not found: {input_path}")
-    if not input_path.is_file():
-        raise MSAValidationError(f"Input path is not a regular file: {input_path}")
+    try:
+        with input_path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise MSAValidationError(f"Input path is not a regular file: {input_path}")
+            raw_bytes = fh.read(MAX_FILE_SIZE_BYTES + 1)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Input FASTA file not found: {input_path}") from exc
+    except IsADirectoryError as exc:
+        raise MSAValidationError(f"Input path is not a regular file: {input_path}") from exc
 
-    file_size = input_path.stat().st_size
-    if file_size > MAX_FILE_SIZE_BYTES:
+    if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
+        reported_size = max(st.st_size, len(raw_bytes))
         raise MSAValidationError(
-            f"Input file size ({file_size} bytes) exceeds maximum limit of "
+            f"Input file size ({reported_size} bytes) exceeds maximum limit of "
             f"{MAX_FILE_SIZE_BYTES} bytes (4 MB)."
         )
-    if file_size == 0:
+    if not raw_bytes:
         raise MSAValidationError(f"Input FASTA file is empty: {input_path}")
 
     try:
-        raw_text = input_path.read_text(encoding="utf-8-sig")
+        raw_text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise MSAValidationError(
             f"Input FASTA file '{input_path.name}' is not valid UTF-8: {exc}"
         ) from exc
     records = parse_fasta_records(raw_text)
-
-    num_seqs = len(records)
-    if num_seqs < MIN_SEQUENCES:
-        raise MSAValidationError(
-            f"Input FASTA contains {num_seqs} sequence(s); at least {MIN_SEQUENCES} "
-            "sequences are required for multiple sequence alignment."
-        )
-    if num_seqs > MAX_SEQUENCES:
-        raise MSAValidationError(
-            f"Input FASTA contains {num_seqs} sequences, exceeding the maximum limit "
-            f"of {MAX_SEQUENCES} sequences."
-        )
-
-    seen_ids: set[str] = set()
-    for seq_id, _, seq in records:
-        if seq_id in seen_ids:
-            raise MSAValidationError(
-                f"Duplicate sequence identifier '{seq_id}' found in FASTA input."
-            )
-        seen_ids.add(seq_id)
-        upper_seq = seq.upper()
-        invalid_chars = sorted(
-            {ch for ch in upper_seq if ch not in VALID_PROTEIN_ALPHABET}
-        )
-        if invalid_chars:
-            sample_bad = "".join(invalid_chars[:10])
-            raise MSAValidationError(
-                f"Sequence '{seq_id}' contains invalid non-IUPAC protein character(s): {sample_bad!r}."
-            )
-        ungapped = upper_seq.replace("-", "").replace(".", "")
-        if not ungapped:
-            raise MSAValidationError(
-                f"Sequence '{seq_id}' contains no amino acid residues."
-            )
-
+    validate_protein_records(
+        records,
+        source_label="Input FASTA",
+        max_sequences=MAX_SEQUENCES,
+    )
     return raw_text, records
 
 
@@ -459,7 +467,7 @@ def _pairwise_needleman_wunsch(seq_a: str, seq_b: str) -> Tuple[str, str]:
     """Lightweight global pairwise alignment for moderate-length protein sequences."""
     m, n = len(seq_a), len(seq_b)
     if m * n > 250_000:
-        # Fast center-padded fallback for very long sequences
+        # Fast right-padded fallback for very long sequences
         target_len = max(m, n)
         return seq_a.ljust(target_len, "-"), seq_b.ljust(target_len, "-")
 
@@ -510,14 +518,18 @@ def _pairwise_needleman_wunsch(seq_a: str, seq_b: str) -> Tuple[str, str]:
 
 def _synthesize_msa(records: List[Tuple[str, str, str]]) -> List[Tuple[str, str, str]]:
     """Deterministically align arbitrary sequences for offline mock mode."""
+    # If all inputs already have identical aligned length with gaps, preserve them
+    if records:
+        first_len = len(records[0][2])
+        if all(len(seq) == first_len for _, _, seq in records) and any(
+            "-" in seq for _, _, seq in records
+        ):
+            return [(sid, desc, seq.upper()) for sid, desc, seq in records]
+
     stripped = [
         (sid, desc, seq.replace("-", "").replace(".", "").upper())
         for sid, desc, seq in records
     ]
-    # If all inputs already have identical aligned length with gaps, preserve them
-    orig_lengths = {len(seq) for _, _, seq in records}
-    if len(orig_lengths) == 1 and any("-" in seq for _, _, seq in records):
-        return [(sid, desc, seq.upper()) for sid, desc, seq in records]
 
     # Center-star alignment anchored on the longest sequence
     anchor_idx = max(range(len(stripped)), key=lambda idx: len(stripped[idx][2]))
@@ -568,20 +580,22 @@ def _compute_pim_from_aligned(
     n = len(seqs)
     matrix: List[List[float]] = [[0.0] * n for _ in range(n)]
 
+    gap_chars = _GAP_CHARS
     for i in range(n):
-        for j in range(n):
-            if i == j:
-                matrix[i][j] = 100.0
-                continue
+        matrix[i][i] = 100.0
+        seq_i = seqs[i]
+        for j in range(i + 1, n):
             matches = 0
             compared = 0
-            for ca, cb in zip(seqs[i], seqs[j]):
-                if ca not in ("-", ".") and cb not in ("-", "."):
-                    compared += 1
-                    if ca == cb:
-                        matches += 1
+            for ca, cb in zip(seq_i, seqs[j]):
+                if ca in gap_chars or cb in gap_chars:
+                    continue
+                compared += 1
+                if ca == cb:
+                    matches += 1
             pct = round((100.0 * matches / compared), 2) if compared > 0 else 0.0
             matrix[i][j] = pct
+            matrix[j][i] = pct
 
     pim_lines = ["# Percent Identity Matrix - generated by Clustal Omega pipeline"]
     for idx, sid in enumerate(seq_ids):
@@ -610,51 +624,71 @@ def build_newick_from_pim(seq_ids: List[str], matrix: List[List[float]]) -> str:
     if len(seq_ids) == 1:
         return f"({_quote_newick_label(seq_ids[0])}:0.01000);"
 
-    clusters: Dict[int, Tuple[str, float, int]] = {
-        i: (_quote_newick_label(sid), 0.0, 1) for i, sid in enumerate(seq_ids)
-    }
-    dists: Dict[Tuple[int, int], float] = {}
     n = len(seq_ids)
+    # Leaf slots hold quoted labels; internal slots hold (left_id, branch_l, right_id, branch_r).
+    nodes: List[Any] = [_quote_newick_label(sid) for sid in seq_ids]
+    clusters: Dict[int, Tuple[float, int]] = {i: (0.0, 1) for i in range(n)}
+    dists: Dict[int, Dict[int, float]] = {i: {} for i in range(n)}
+    heap: List[Tuple[float, int, int]] = []
     for i in range(n):
+        row = matrix[i]
+        dists_i = dists[i]
         for j in range(i + 1, n):
-            ident = max(0.0, min(100.0, matrix[i][j]))
+            ident = max(0.0, min(100.0, row[j]))
             dist = max(0.002, round(1.0 - (ident / 100.0), 5))
-            dists[(i, j)] = dist
-            dists[(j, i)] = dist
+            dists_i[j] = dist
+            dists[j][i] = dist
+            heap.append((dist, i, j))
+    heapq.heapify(heap)
 
-    next_id = n
     while len(clusters) > 1:
-        active_ids = sorted(clusters.keys())
-        best_pair = (active_ids[0], active_ids[1])
-        best_dist = dists.get(best_pair, 0.5)
-        for idx_a in range(len(active_ids)):
-            for idx_b in range(idx_a + 1, len(active_ids)):
-                pair = (active_ids[idx_a], active_ids[idx_b])
-                d = dists.get(pair, 0.5)
-                if d < best_dist:
-                    best_dist = d
-                    best_pair = pair
+        while True:
+            best_dist, a, b = heapq.heappop(heap)
+            if a in clusters and b in clusters:
+                break
 
-        a, b = best_pair
-        newick_a, height_a, size_a = clusters.pop(a)
-        newick_b, height_b, size_b = clusters.pop(b)
+        height_a, size_a = clusters.pop(a)
+        height_b, size_b = clusters.pop(b)
+        dists_a = dists.pop(a)
+        dists_b = dists.pop(b)
+        new_id = len(nodes)
         new_height = best_dist / 2.0
         branch_a = max(0.001, new_height - height_a)
         branch_b = max(0.001, new_height - height_b)
-        merged_newick = f"({newick_a}:{branch_a:.5f},{newick_b}:{branch_b:.5f})"
+        nodes.append((a, branch_a, b, branch_b))
 
-        for other_id, (_, _, _) in clusters.items():
-            d_ao = dists.get((a, other_id), 0.5)
-            d_bo = dists.get((b, other_id), 0.5)
-            d_new = (d_ao * size_a + d_bo * size_b) / (size_a + size_b)
-            dists[(next_id, other_id)] = d_new
-            dists[(other_id, next_id)] = d_new
+        total_size = size_a + size_b
+        dists_new: Dict[int, float] = {}
+        for other_id in clusters:
+            d_ao = dists_a.get(other_id, 0.5)
+            d_bo = dists_b.get(other_id, 0.5)
+            dists_other = dists[other_id]
+            dists_other.pop(a, None)
+            dists_other.pop(b, None)
+            d_new = (d_ao * size_a + d_bo * size_b) / total_size
+            dists_new[other_id] = d_new
+            dists_other[new_id] = d_new
+            # Monotonic new_id preserves canonical u < v ordering for deterministic tie-breaking.
+            heapq.heappush(heap, (d_new, other_id, new_id))
 
-        clusters[next_id] = (merged_newick, new_height, size_a + size_b)
-        next_id += 1
+        dists[new_id] = dists_new
+        clusters[new_id] = (new_height, total_size)
 
-    final_newick = next(iter(clusters.values()))[0]
-    return f"{final_newick};\n"
+    out: List[str] = []
+    emit_stack: List[Any] = [next(iter(clusters))]
+    while emit_stack:
+        item = emit_stack.pop()
+        if isinstance(item, str):
+            out.append(item)
+            continue
+        node = nodes[item]
+        if isinstance(node, str):
+            out.append(node)
+        else:
+            left_id, branch_l, right_id, branch_r = node
+            emit_stack.extend((f":{branch_r:.5f})", right_id, f":{branch_l:.5f},", left_id, "("))
+    out.append(";\n")
+    return "".join(out)
 
 
 def execute_mock_alignment(
@@ -683,7 +717,7 @@ def execute_mock_alignment(
         if fa_path.is_file() and pim_path.is_file() and tree_path.is_file():
             logger.info(
                 "Loaded pre-computed globin fixtures from %s",
-                _format_rel_path(sample_dir),
+                format_rel_path(sample_dir),
             )
             return (
                 fa_path.read_text(encoding="utf-8"),
@@ -725,10 +759,24 @@ def submit_and_poll_ebi(
         "outfmt": "fa",
     }
 
+    def _raise_for_status(resp: Any) -> None:
+        if hasattr(resp, "raise_for_status"):
+            resp.raise_for_status()
+
+    def _fetch_optional_result(endpoint_suffix: str, label: str) -> str:
+        try:
+            resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/{endpoint_suffix}")
+            if getattr(resp, "status_code", 200) < 400:
+                candidate = resp.text.strip()
+                if candidate and not candidate.startswith("<"):
+                    return resp.text
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            logger.warning("Could not retrieve optional %s endpoint: %s", label, exc)
+        return ""
+
     logger.info("Submitting Clustal Omega job to %s (qps=%.1f)...", run_url, DEFAULT_QPS)
     run_resp = client.post(run_url, data=payload)
-    if hasattr(run_resp, "raise_for_status"):
-        run_resp.raise_for_status()
+    _raise_for_status(run_resp)
     job_id = run_resp.text.strip()
     if not job_id or not _EBI_JOB_ID_RE.fullmatch(job_id):
         raise MSAApiError(
@@ -741,8 +789,7 @@ def submit_and_poll_ebi(
     start_ts = time.monotonic()
     while True:
         status_resp = client.get(status_url)
-        if hasattr(status_resp, "raise_for_status"):
-            status_resp.raise_for_status()
+        _raise_for_status(status_resp)
         status = status_resp.text.strip().upper()
         logger.info("Job %s status: %s", job_id, status)
 
@@ -763,8 +810,7 @@ def submit_and_poll_ebi(
         time.sleep(poll_interval)
 
     fa_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/fa")
-    if hasattr(fa_resp, "raise_for_status"):
-        fa_resp.raise_for_status()
+    _raise_for_status(fa_resp)
     aligned_fasta = fa_resp.text
 
     try:
@@ -783,25 +829,8 @@ def submit_and_poll_ebi(
             f"EBI Clustal Omega returned non-uniform or empty alignment for job {job_id}."
         )
 
-    pim_text = ""
-    try:
-        pim_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/pim")
-        if getattr(pim_resp, "status_code", 200) < 400:
-            candidate_pim = pim_resp.text.strip()
-            if candidate_pim and not candidate_pim.startswith("<"):
-                pim_text = pim_resp.text
-    except Exception as exc:  # pragma: no cover - defensive fallback
-        logger.warning("Could not retrieve optional PIM endpoint: %s", exc)
-
-    tree_text = ""
-    try:
-        tree_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/phylotree")
-        if getattr(tree_resp, "status_code", 200) < 400:
-            candidate_tree = tree_resp.text.strip()
-            if candidate_tree and not candidate_tree.startswith("<"):
-                tree_text = tree_resp.text
-    except Exception as exc:  # pragma: no cover - defensive fallback
-        logger.warning("Could not retrieve optional phylotree endpoint: %s", exc)
+    pim_text = _fetch_optional_result("pim", "PIM")
+    tree_text = _fetch_optional_result("phylotree", "phylotree")
 
     if not pim_text or not tree_text:
         computed_pim = _compute_pim_from_aligned(aligned_records)
@@ -825,7 +854,7 @@ def run_alignment(
     http_client: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Validate input, enforce license guard, and execute MSA alignment."""
-    ensure_license_guard(allow_write=not dry_run)
+    license_file = ensure_license_guard(allow_write=not dry_run)
     raw_fasta, records = validate_input_fasta(input_fasta)
     email = load_user_email()
 
@@ -858,25 +887,22 @@ def run_alignment(
             http_client=http_client,
         )
 
-    output_fasta.parent.mkdir(parents=True, exist_ok=True)
-    output_fasta.write_text(aligned_fasta, encoding="utf-8")
-    logger.info("Saved aligned FASTA to %s", _format_rel_path(output_fasta))
-
-    if output_pim is not None:
-        output_pim.parent.mkdir(parents=True, exist_ok=True)
-        output_pim.write_text(pim_data, encoding="utf-8")
-        logger.info("Saved Percent Identity Matrix to %s", _format_rel_path(output_pim))
-
-    if output_tree is not None:
-        output_tree.parent.mkdir(parents=True, exist_ok=True)
-        output_tree.write_text(tree_data, encoding="utf-8")
-        logger.info("Saved Newick phylogenetic guide tree to %s", _format_rel_path(output_tree))
+    for out_path, content, label in (
+        (output_fasta, aligned_fasta, "aligned FASTA"),
+        (output_pim, pim_data, "Percent Identity Matrix"),
+        (output_tree, tree_data, "Newick phylogenetic guide tree"),
+    ):
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(content, encoding="utf-8")
+            logger.info("Saved %s to %s", label, format_rel_path(out_path))
 
     return {
-        "input_fasta": _format_rel_path(input_fasta),
-        "output_fasta": _format_rel_path(output_fasta),
-        "output_pim": _format_rel_path(output_pim) if output_pim else None,
-        "output_tree": _format_rel_path(output_tree) if output_tree else None,
+        "license_file": format_rel_path(license_file),
+        "input_fasta": format_rel_path(input_fasta),
+        "output_fasta": format_rel_path(output_fasta),
+        "output_pim": format_rel_path(output_pim) if output_pim else None,
+        "output_tree": format_rel_path(output_tree) if output_tree else None,
         "num_sequences": len(records),
         "mock": mock,
     }

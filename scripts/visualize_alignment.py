@@ -294,8 +294,15 @@ def render_static_alignment_svg(
             )
 
     # Render sequence rows
+    palette = COLOR_PALETTES.get(scheme, COLOR_PALETTES["Semantic"])
+    half_cell_w = cell_width // 2
+    rect_w = cell_width - 1.5
+    rect_h = cell_height - 3
+    cell_cache: Dict[str, Tuple[str, str]] = {}
     for row_idx, seq_obj in enumerate(sequences):
         y = top_margin + row_idx * cell_height
+        rect_y = y + 1.5
+        text_y = y + 15
         seq_id = html.escape(str(seq_obj["id"]))
         unaligned_len = int(seq_obj.get("unaligned_length", 0))
         if row_idx % 2 == 1:
@@ -303,23 +310,32 @@ def render_static_alignment_svg(
                 f'<rect x="0" y="{y}" width="{total_width}" height="{cell_height}" fill="{bg_header}" fill-opacity="0.45" />'
             )
         svg_parts.append(
-            f'<text x="14" y="{y + 15}" fill="{text_primary}" font-weight="500">'
+            f'<text x="14" y="{text_y}" fill="{text_primary}" font-weight="500">'
             f"{seq_id} ({unaligned_len}aa)</text>"
         )
         aligned_str = str(seq_obj["aligned_sequence"])
         for col_idx, aa in enumerate(aligned_str):
             x = label_width + col_idx * cell_width
-            if aa not in ("-", "."):
-                bg = get_residue_color(aa, scheme=scheme)
+            is_gap = aa in ("-", ".")
+            if is_gap:
                 svg_parts.append(
-                    f'<rect x="{x + 0.5}" y="{y + 1.5}" width="{cell_width - 1.5}" '
-                    f'height="{cell_height - 3}" fill="{bg}" fill-opacity="0.24" '
-                    f'stroke="{bg}" stroke-opacity="0.28" stroke-width="0.6" rx="2.5" />'
+                    f'<text x="{x + half_cell_w}" y="{text_y}" text-anchor="middle" '
+                    f'fill="{text_secondary}">{aa}</text>'
                 )
-            text_color = text_primary if aa not in ("-", ".") else text_secondary
+                continue
+            cached = cell_cache.get(aa)
+            if cached is None:
+                cached = (palette.get(aa.upper(), "#787774"), html.escape(aa))
+                cell_cache[aa] = cached
+            bg, escaped_aa = cached
             svg_parts.append(
-                f'<text x="{x + (cell_width // 2)}" y="{y + 15}" text-anchor="middle" '
-                f'fill="{text_color}">{html.escape(aa)}</text>'
+                f'<rect x="{x + 0.5}" y="{rect_y}" width="{rect_w}" '
+                f'height="{rect_h}" fill="{bg}" fill-opacity="0.24" '
+                f'stroke="{bg}" stroke-opacity="0.28" stroke-width="0.6" rx="2.5" />'
+            )
+            svg_parts.append(
+                f'<text x="{x + half_cell_w}" y="{text_y}" text-anchor="middle" '
+                f'fill="{text_primary}">{escaped_aa}</text>'
             )
 
     # Consensus row
@@ -447,12 +463,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    if not args.metrics.is_file():
-        logger.error("Metrics JSON file not found: %s", args.metrics.name)
-        return 1
-
     try:
-        metrics_data = json.loads(args.metrics.read_text(encoding="utf-8-sig"))
+        with args.metrics.open("r", encoding="utf-8-sig") as fh:
+            metrics_data = json.load(fh)
         if not isinstance(metrics_data, dict):
             raise ValueError("Metrics JSON root must be an object.")
         if args.output.suffix.lower() == ".svg":
@@ -460,17 +473,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             columns = metrics_data.get("columns")
             if not isinstance(sequences, list) or not isinstance(columns, list):
                 raise ValueError("Metrics JSON must contain 'sequences' and 'columns' lists.")
-            svg_text = render_static_alignment_svg(
+            output_text = render_static_alignment_svg(
                 sequences=sequences,
                 columns=columns,
                 scheme=args.scheme,
             )
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(svg_text, encoding="utf-8")
         else:
-            html_fragment = generate_alignment_component_html()
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(html_fragment + "\n", encoding="utf-8")
+            output_text = generate_alignment_component_html() + "\n"
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(output_text, encoding="utf-8")
+    except (FileNotFoundError, IsADirectoryError):
+        logger.error("Metrics JSON file not found: %s", args.metrics.name)
+        return 1
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         logger.error("Failed to generate alignment visualization: %s", exc)
         return 1

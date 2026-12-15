@@ -23,8 +23,8 @@ compilation.
 from __future__ import annotations
 
 import argparse
+import heapq
 import logging
-import os
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
@@ -39,7 +39,7 @@ try:
     from scripts.msa_align import (
         MSAApiError,
         MSAValidationError,
-        ensure_license_guard,
+        format_rel_path,
         run_alignment,
     )
 except ImportError:
@@ -53,7 +53,7 @@ except ImportError:
     from msa_align import (  # type: ignore
         MSAApiError,
         MSAValidationError,
-        ensure_license_guard,
+        format_rel_path,
         run_alignment,
     )
 
@@ -62,14 +62,6 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("run_pipeline")
-
-
-def _format_rel_path(path: Path) -> str:
-    """Format a path relative to the current working directory when possible."""
-    try:
-        return os.path.relpath(path, Path.cwd())
-    except ValueError:
-        return str(path)
 
 
 def format_executive_summary(
@@ -82,11 +74,11 @@ def format_executive_summary(
     summary = metrics["summary"]
     columns = metrics["columns"]
 
-    # Sort columns by conservation score descending, then position ascending
-    top_conserved = sorted(
+    top_conserved = heapq.nsmallest(
+        10,
         columns,
         key=lambda c: (-float(c["conservation_score"]), int(c["position"])),
-    )[:10]
+    )
     top_positions_str = ", ".join(
         f"Col {c['position']} ({c['modal_aa']}, score={c['conservation_score']:.2f})"
         for c in top_conserved
@@ -128,9 +120,9 @@ def format_executive_summary(
     lines.extend(
         [
             "Generated Artifacts:",
-            f"  - Aligned FASTA  : {_format_rel_path(aligned_fasta_path)}",
-            f"  - Metrics JSON   : {_format_rel_path(metrics_json_path)}",
-            f"  - HTML Dashboard : {_format_rel_path(dashboard_path)}",
+            f"  - Aligned FASTA  : {format_rel_path(aligned_fasta_path)}",
+            f"  - Metrics JSON   : {format_rel_path(metrics_json_path)}",
+            f"  - HTML Dashboard : {format_rel_path(dashboard_path)}",
             "------------------------------------------------------------------------",
             "Academic Attribution (EMBL-EBI Clustal Omega):",
         ]
@@ -167,9 +159,6 @@ def execute_pipeline(
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Run the complete end-to-end alignment, analysis, and dashboard pipeline."""
-    # Step 1: Pre-flight license guard (read-only during --dry-run)
-    license_file = ensure_license_guard(allow_write=not dry_run)
-
     # If user passed a .html file path to -o instead of a directory, use its parent
     if output_dir.suffix.lower() in (".html", ".htm"):
         dashboard_path = output_dir
@@ -183,7 +172,7 @@ def execute_pipeline(
     tree_path = target_dir / "tree.dnd"
     metrics_json_path = target_dir / "metrics.json"
 
-    # Step 2 & 3: Validate input and execute alignment
+    # run_alignment enforces the license guard (read-only when dry_run=True) and creates target_dir.
     align_result = run_alignment(
         input_fasta=input_fasta,
         output_fasta=aligned_fasta_path,
@@ -195,16 +184,12 @@ def execute_pipeline(
     if dry_run:
         return align_result
 
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    # Step 4: Quantitative conservation and identity metrics
     metrics = analyze_alignment(
         alignment_path=aligned_fasta_path,
         features_arg=features,
         output_json_path=metrics_json_path,
     )
 
-    # Step 5: Compile standalone interactive dashboard
     dashboard_title = title or f"MSA Analysis: {input_fasta.stem}"
     compile_dashboard(
         alignment_path=aligned_fasta_path,
@@ -214,9 +199,9 @@ def execute_pipeline(
         tree_path=tree_path,
         title=dashboard_title,
         execution_mode="mock" if mock else "live",
+        metrics_data=metrics,
     )
 
-    # Step 6: Print formatted executive summary to stdout
     summary_text = format_executive_summary(
         metrics=metrics,
         dashboard_path=dashboard_path,
@@ -226,12 +211,12 @@ def execute_pipeline(
     _safe_print(summary_text)
 
     return {
-        "license_file": _format_rel_path(license_file),
-        "aligned_fasta": _format_rel_path(aligned_fasta_path),
-        "pim_file": _format_rel_path(pim_path),
-        "tree_file": _format_rel_path(tree_path),
-        "metrics_json": _format_rel_path(metrics_json_path),
-        "dashboard_html": _format_rel_path(dashboard_path),
+        "license_file": align_result["license_file"],
+        "aligned_fasta": format_rel_path(aligned_fasta_path),
+        "pim_file": format_rel_path(pim_path),
+        "tree_file": format_rel_path(tree_path),
+        "metrics_json": format_rel_path(metrics_json_path),
+        "dashboard_html": format_rel_path(dashboard_path),
         "summary": metrics["summary"],
     }
 

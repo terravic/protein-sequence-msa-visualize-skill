@@ -25,8 +25,10 @@ HTML5 application (dashboard.html) supporting offline viewing and live SSE updat
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import html
+import itertools
 import json
 import logging
 import math
@@ -37,9 +39,11 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
+    from scripts.analyze_msa import BIOCHEMICAL_GROUPS
     from scripts.msa_align import (
         MSAValidationError,
         build_newick_from_pim,
+        format_rel_path,
         parse_fasta_records,
     )
     from scripts.visualize_alignment import (
@@ -48,8 +52,11 @@ try:
         generate_alignment_component_html,
     )
     from scripts.visualize_matrix import (
+        classify_identity_tier,
         compute_tree_layout,
         generate_matrix_and_tree_component_html,
+        interpolate_hex_color,
+        load_newick_file,
         parse_newick,
         parse_pim_file,
         render_tree_svg,
@@ -57,9 +64,11 @@ try:
     )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from analyze_msa import BIOCHEMICAL_GROUPS  # type: ignore
     from msa_align import (  # type: ignore
         MSAValidationError,
         build_newick_from_pim,
+        format_rel_path,
         parse_fasta_records,
     )
     from visualize_alignment import (  # type: ignore
@@ -68,13 +77,35 @@ except ImportError:
         generate_alignment_component_html,
     )
     from visualize_matrix import (  # type: ignore
+        classify_identity_tier,
         compute_tree_layout,
         generate_matrix_and_tree_component_html,
+        interpolate_hex_color,
+        load_newick_file,
         parse_newick,
         parse_pim_file,
         render_tree_svg,
         validate_and_align_pim,
     )
+
+_COINCIDENT_NUDGE_LEN = math.sqrt(1.0 + 0.1225 + 0.2025)
+_EXECUTION_MODE_META: Dict[str, Tuple[str, str, str]] = {
+    "mock": (
+        "Offline Deterministic Mock (no network call)",
+        "MOCK",
+        "Offline Deterministic Mock (EMBL-EBI Clustal Omega schema)",
+    ),
+    "external": (
+        "Pre-computed Alignment Artifact",
+        "EXTERNAL",
+        "Pre-computed Alignment (EMBL-EBI Clustal Omega format)",
+    ),
+}
+_DEFAULT_EXECUTION_MODE_META = (
+    "EMBL-EBI Clustal Omega (1.0 QPS polite-http)",
+    "NOMINAL",
+    "EMBL-EBI Clustal Omega",
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -136,44 +167,47 @@ def detect_host_system_theme() -> str:
         if sys.platform == "win32":
             import winreg  # type: ignore
 
-            subkey = "\\".join(
-                ("Software", "Windows", "CurrentVersion", "Themes", "Personalize")
-            )
-            for root_path in (subkey,):
-                try:
-                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, root_path) as key:
-                        val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                        return "dark" if int(val) == 0 else "light"
-                except OSError:
-                    pass
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Windows\CurrentVersion\Themes\Personalize",
+                ) as key:
+                    val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                    return "dark" if int(val) == 0 else "light"
+            except OSError:
+                return "light"
 
         # POSIX desktop environments
-        gtk_theme = os.environ.get("GTK_THEME", "").lower()
-        if "dark" in gtk_theme:
+        if "dark" in os.environ.get("GTK_THEME", "").lower():
             return "dark"
 
-        for gsettings_cmd in (
-            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-            ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
-        ):
-            try:
-                proc = subprocess.run(
-                    gsettings_cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=1.2,
-                    check=False,
-                )
-                if proc.returncode == 0 and "dark" in proc.stdout.strip().lower():
-                    return "dark"
-            except (FileNotFoundError, subprocess.SubprocessError):
-                break
+        if any(os.environ.get(var) for var in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")):
+            for gsettings_cmd in (
+                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+            ):
+                try:
+                    proc = subprocess.run(
+                        gsettings_cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=1.2,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and "dark" in proc.stdout.strip().lower():
+                        return "dark"
+                except (FileNotFoundError, subprocess.SubprocessError):
+                    break
 
         kde_cfg = Path.home() / ".config" / "kdeglobals"
-        if kde_cfg.is_file():
-            for line in kde_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.strip().lower().startswith("colorscheme=") and "dark" in line.lower():
-                    return "dark"
+        try:
+            with kde_cfg.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    lowered = line.strip().lower()
+                    if lowered.startswith("colorscheme=") and "dark" in lowered:
+                        return "dark"
+        except OSError:
+            pass
     except Exception:
         pass
     return "light"
@@ -192,34 +226,27 @@ def classify_sequence_nodes(
 
     for i, seq in enumerate(sequences):
         seq_id = str(seq["id"])
-        off_diag: List[float] = []
+        off_count = 0
+        off_sum = 0.0
+        max_id = float("-inf")
         if i < len(mat):
             for j, val in enumerate(mat[i]):
                 if i != j:
-                    off_diag.append(float(val))
-        max_id = max(off_diag) if off_diag else 100.0
-        mean_id = (sum(off_diag) / len(off_diag)) if off_diag else 100.0
+                    fval = float(val)
+                    off_count += 1
+                    off_sum += fval
+                    if fval > max_id:
+                        max_id = fval
+        if off_count == 0:
+            max_id = 100.0
+            mean_id = 100.0
+        else:
+            mean_id = off_sum / off_count
 
         if ref_id and seq_id == ref_id:
-            color = "#059669"  # Functional Emerald
-            category = "VALIDATED REF"
-            severity = "validated"
-        elif max_id >= 40.0:
-            color = "#0D9488"  # Vibrant Teal
-            category = "PRIMARY HOMOLOG"
-            severity = "nominal"
-        elif max_id >= 25.0:
-            color = "#4F46E5"  # Vivid Indigo
-            category = "PARALOG GROUP"
-            severity = "comparison"
-        elif max_id >= 18.0:
-            color = "#D97706"  # Energetic Amber
-            category = "INTERMEDIATE"
-            severity = "warning"
+            color, category, severity = "#059669", "VALIDATED REF", "validated"
         else:
-            color = "#E11D48"  # Deep Rose
-            category = "DISTANT OUTLIER"
-            severity = "critical"
+            color, category, severity = classify_identity_tier(max_id)
 
         states.append(
             {
@@ -242,25 +269,13 @@ def compute_input_sequence_profiles(
     node_states: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Compute raw unaligned input sequence statistics and biochemical composition."""
-    hydrophobic_set = frozenset("AVLIMFWY")
-    polar_set = frozenset("STNQ")
-    acidic_set = frozenset("DE")
-    basic_set = frozenset("KRH")
-    special_set = frozenset("CGP")
-
     state_by_id = {s["id"]: s for s in (node_states or [])}
     profiles: List[Dict[str, Any]] = []
     for seq_obj in sequences:
         aligned_seq = str(seq_obj.get("aligned_sequence", "")).upper()
-        raw_seq = "".join(ch for ch in aligned_seq if ch not in ("-", "."))
+        raw_seq = aligned_seq.replace("-", "").replace(".", "")
         total = max(1, len(raw_seq))
-
-        hydro = sum(1 for ch in raw_seq if ch in hydrophobic_set)
-        polar = sum(1 for ch in raw_seq if ch in polar_set)
-        acidic = sum(1 for ch in raw_seq if ch in acidic_set)
-        basic = sum(1 for ch in raw_seq if ch in basic_set)
-        special = sum(1 for ch in raw_seq if ch in special_set)
-
+        counts = Counter(raw_seq)
         kd_sum = sum(KYTE_DOOLITTLE_SCORES.get(ch, 0.0) for ch in raw_seq)
         gravy = round(kd_sum / total, 3)
         st = state_by_id.get(str(seq_obj["id"]), {})
@@ -279,11 +294,11 @@ def compute_input_sequence_profiles(
                 "node_color": st.get("color", "#0D9488"),
                 "max_pairwise_identity": st.get("max_pairwise_identity", 0.0),
                 "composition_pct": {
-                    "hydrophobic": round(100.0 * hydro / total, 1),
-                    "polar": round(100.0 * polar / total, 1),
-                    "acidic": round(100.0 * acidic / total, 1),
-                    "basic": round(100.0 * basic / total, 1),
-                    "special": round(100.0 * special / total, 1),
+                    group: round(
+                        100.0 * sum(cnt for aa, cnt in counts.items() if aa in members) / total,
+                        1,
+                    )
+                    for group, members in BIOCHEMICAL_GROUPS.items()
                 },
             }
         )
@@ -314,15 +329,10 @@ def compute_validation_telemetry(
 
     inv_state = "validated" if inv_cols > 0 else "warning"
 
-    if execution_mode == "mock":
-        prov_detail = f"Artifact {alignment_path.name} | Offline Deterministic Mock (no network call)"
-        prov_status = "MOCK"
-    elif execution_mode == "external":
-        prov_detail = f"Artifact {alignment_path.name} | Pre-computed Alignment Artifact"
-        prov_status = "EXTERNAL"
-    else:
-        prov_detail = f"Artifact {alignment_path.name} | EMBL-EBI Clustal Omega (1.0 QPS polite-http)"
-        prov_status = "NOMINAL"
+    prov_label, prov_status, _ = _EXECUTION_MODE_META.get(
+        execution_mode, _DEFAULT_EXECUTION_MODE_META
+    )
+    prov_detail = f"Artifact {alignment_path.name} | {prov_label}"
 
     return [
         {
@@ -358,24 +368,6 @@ def compute_validation_telemetry(
     ]
 
 
-def _hex_to_rgba(hex_code: str, alpha: float) -> str:
-    h = hex_code.lstrip("#")
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    return f"rgba({r}, {g}, {b}, {alpha:.2f})"
-
-
-def _interpolate_hex(hex_a: str, hex_b: str, t: float) -> str:
-    ratio = max(0.0, min(1.0, t))
-    ha = hex_a.lstrip("#")
-    hb = hex_b.lstrip("#")
-    ra, ga, ba = int(ha[0:2], 16), int(ha[2:4], 16), int(ha[4:6], 16)
-    rb, gb, bb = int(hb[0:2], 16), int(hb[2:4], 16), int(hb[4:6], 16)
-    r = round(ra + (rb - ra) * ratio)
-    g = round(ga + (gb - ga) * ratio)
-    b = round(ba + (bb - ba) * ratio)
-    return f"#{r:02X}{g:02X}{b:02X}"
-
-
 def compute_deterministic_3d_nodes(
     sequences: List[Dict[str, Any]],
     identity_matrices: Dict[str, Any],
@@ -388,28 +380,35 @@ def compute_deterministic_3d_nodes(
         return []
     state_map = {s["id"]: s for s in node_states}
     profile_map = {p["id"]: p for p in (input_profiles or [])}
+    xs = [0.0] * n
+    ys = [0.0] * n
+    zs = [0.0] * n
+    vxs = [0.0] * n
+    vys = [0.0] * n
+    vzs = [0.0] * n
     nodes: List[Dict[str, Any]] = []
     # Golden-angle spherical Fibonacci seeding prevents collinear/eclipsed initial positions
     golden_angle = math.pi * (3.0 - math.sqrt(5.0))
     for i, seq in enumerate(sequences):
-        y_unit = 1.0 - (2.0 * (i + 0.5) / max(1, n))
+        y_unit = 1.0 - (2.0 * (i + 0.5) / n)
         ring_r = math.sqrt(max(0.05, 1.0 - y_unit * y_unit))
         theta = golden_angle * i + 0.35
         radius = 132.0
-        st = state_map.get(str(seq["id"]), {})
-        prof = profile_map.get(str(seq["id"]), {})
+        xs[i] = math.cos(theta) * ring_r * radius
+        ys[i] = y_unit * radius * 0.72
+        zs[i] = math.sin(theta) * ring_r * radius
+        seq_id = str(seq["id"])
+        st = state_map.get(seq_id, {})
+        prof = profile_map.get(seq_id, {})
         nodes.append(
             {
                 "index": i,
-                "id": str(seq["id"]),
-                "label": str(seq["id"]).split("|")[-1],
+                "id": seq_id,
+                "label": seq_id.split("|")[-1],
                 "length": int(seq.get("unaligned_length", 0)),
-                "x": math.cos(theta) * ring_r * radius,
-                "y": y_unit * radius * 0.72,
-                "z": math.sin(theta) * ring_r * radius,
-                "vx": 0.0,
-                "vy": 0.0,
-                "vz": 0.0,
+                "x": xs[i],
+                "y": ys[i],
+                "z": zs[i],
                 "color": st.get("color", "#0D9488"),
                 "category": st.get("category", "NOMINAL"),
                 "severity": st.get("severity", "nominal"),
@@ -424,103 +423,114 @@ def compute_deterministic_3d_nodes(
         )
 
     mat = identity_matrices.get("coverage") or identity_matrices.get("global") or []
+    target_dists = [
+        [
+            max(
+                104.0,
+                248.0 - (float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 20.0) * 1.45,
+            )
+            for j in range(n)
+        ]
+        for i in range(n)
+    ]
     for _ in range(160):
         for i in range(n):
+            xi, yi, zi = xs[i], ys[i], zs[i]
+            targets_i = target_dists[i]
             for j in range(i + 1, n):
-                dx = nodes[j]["x"] - nodes[i]["x"]
-                dy = nodes[j]["y"] - nodes[i]["y"]
-                dz = nodes[j]["z"] - nodes[i]["z"]
+                dx = xs[j] - xi
+                dy = ys[j] - yi
+                dz = zs[j] - zi
                 dist_sq = dx * dx + dy * dy + dz * dz + 16.0
                 dist = math.sqrt(dist_sq)
                 f_rep = 8200.0 / dist_sq
                 rx, ry, rz = (dx / dist) * f_rep, (dy / dist) * f_rep, (dz / dist) * f_rep
-                nodes[i]["vx"] -= rx
-                nodes[i]["vy"] -= ry
-                nodes[i]["vz"] -= rz
-                nodes[j]["vx"] += rx
-                nodes[j]["vy"] += ry
-                nodes[j]["vz"] += rz
+                vxs[i] -= rx
+                vys[i] -= ry
+                vzs[i] -= rz
+                vxs[j] += rx
+                vys[j] += ry
+                vzs[j] += rz
 
-                ident = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 20.0
-                target_dist = max(104.0, 248.0 - ident * 1.45)
-                diff = dist - target_dist
-                f_attr = 0.018 * diff
+                f_attr = 0.018 * (dist - targets_i[j])
                 ax, ay, az = (dx / dist) * f_attr, (dy / dist) * f_attr, (dz / dist) * f_attr
-                nodes[i]["vx"] += ax
-                nodes[i]["vy"] += ay
-                nodes[i]["vz"] += az
-                nodes[j]["vx"] -= ax
-                nodes[j]["vy"] -= ay
-                nodes[j]["vz"] -= az
+                vxs[i] += ax
+                vys[i] += ay
+                vzs[i] += az
+                vxs[j] -= ax
+                vys[j] -= ay
+                vzs[j] -= az
 
         for i in range(n):
-            nodes[i]["vx"] = (nodes[i]["vx"] - nodes[i]["x"] * 0.009) * 0.78
-            nodes[i]["vy"] = (nodes[i]["vy"] - nodes[i]["y"] * 0.009) * 0.78
-            nodes[i]["vz"] = (nodes[i]["vz"] - nodes[i]["z"] * 0.009) * 0.78
-            nodes[i]["x"] += nodes[i]["vx"]
-            nodes[i]["y"] += nodes[i]["vy"]
-            nodes[i]["z"] += nodes[i]["vz"]
+            vxs[i] = (vxs[i] - xs[i] * 0.009) * 0.78
+            vys[i] = (vys[i] - ys[i] * 0.009) * 0.78
+            vzs[i] = (vzs[i] - zs[i] * 0.009) * 0.78
+            xs[i] += vxs[i]
+            ys[i] += vys[i]
+            zs[i] += vzs[i]
 
     # Explicit post-pass anti-crowding minimum 3D separation guard
     min_sep = 92.0 if n <= 12 else max(62.0, 108.0 - n * 1.8)
+    min_sep_sq = min_sep * min_sep
     for _ in range(36):
         moved = False
         for i in range(n):
             for j in range(i + 1, n):
-                dx = nodes[j]["x"] - nodes[i]["x"]
-                dy = nodes[j]["y"] - nodes[i]["y"]
-                dz = nodes[j]["z"] - nodes[i]["z"]
-                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-                if dist < min_sep:
-                    moved = True
-                    if dist < 1e-4:
-                        dx, dy, dz, dist = 1.0, 0.35, 0.45, math.sqrt(1.0 + 0.1225 + 0.2025)
-                    push = (min_sep - dist) * 0.52
-                    ux, uy, uz = dx / dist, dy / dist, dz / dist
-                    nodes[i]["x"] -= ux * push
-                    nodes[i]["y"] -= uy * push
-                    nodes[i]["z"] -= uz * push
-                    nodes[j]["x"] += ux * push
-                    nodes[j]["y"] += uy * push
-                    nodes[j]["z"] += uz * push
+                dx = xs[j] - xs[i]
+                dy = ys[j] - ys[i]
+                dz = zs[j] - zs[i]
+                dist_sq = dx * dx + dy * dy + dz * dz
+                if dist_sq >= min_sep_sq:
+                    continue
+                moved = True
+                dist = math.sqrt(dist_sq)
+                if dist < 1e-4:
+                    dx, dy, dz, dist = 1.0, 0.35, 0.45, _COINCIDENT_NUDGE_LEN
+                push = (min_sep - dist) * 0.52
+                ux, uy, uz = dx / dist, dy / dist, dz / dist
+                xs[i] -= ux * push
+                ys[i] -= uy * push
+                zs[i] -= uz * push
+                xs[j] += ux * push
+                ys[j] += uy * push
+                zs[j] += uz * push
         if not moved:
             break
 
     # Re-center centroid and normalize bounding radius cleanly
-    cx = sum(nd["x"] for nd in nodes) / n
-    cy = sum(nd["y"] for nd in nodes) / n
-    cz = sum(nd["z"] for nd in nodes) / n
-    for nd in nodes:
-        nd["x"] -= cx
-        nd["y"] -= cy
-        nd["z"] -= cz
+    cx = sum(xs) / n
+    cy = sum(ys) / n
+    cz = sum(zs) / n
+    for i in range(n):
+        xs[i] -= cx
+        ys[i] -= cy
+        zs[i] -= cz
 
-    max_r = max((math.sqrt(nd["x"] ** 2 + nd["y"] ** 2 + nd["z"] ** 2) for nd in nodes), default=1.0)
+    max_r = math.sqrt(max(xs[i] * xs[i] + ys[i] * ys[i] + zs[i] * zs[i] for i in range(n)))
     target_r = 134.0 if n <= 10 else min(175.0, 118.0 + n * 3.5)
     if max_r > 1e-3:
         scale_r = target_r / max_r
         # Keep minimum separation above threshold even after scaling
         if n > 1:
-            min_actual = min(
-                math.sqrt(
-                    (nodes[i]["x"] - nodes[j]["x"]) ** 2
-                    + (nodes[i]["y"] - nodes[j]["y"]) ** 2
-                    + (nodes[i]["z"] - nodes[j]["z"]) ** 2
-                )
+            min_actual_sq = min(
+                (xs[i] - xs[j]) * (xs[i] - xs[j])
+                + (ys[i] - ys[j]) * (ys[i] - ys[j])
+                + (zs[i] - zs[j]) * (zs[i] - zs[j])
                 for i in range(n)
                 for j in range(i + 1, n)
             )
+            min_actual = math.sqrt(min_actual_sq)
             if min_actual > 1e-3 and min_actual * scale_r < min_sep * 0.92:
                 scale_r = max(scale_r, (min_sep * 0.95) / min_actual)
-        for nd in nodes:
-            nd["x"] = round(nd["x"] * scale_r, 3)
-            nd["y"] = round(nd["y"] * scale_r, 3)
-            nd["z"] = round(nd["z"] * scale_r, 3)
-
-    for nd in nodes:
-        nd.pop("vx", None)
-        nd.pop("vy", None)
-        nd.pop("vz", None)
+        for i, nd in enumerate(nodes):
+            nd["x"] = round(xs[i] * scale_r, 3)
+            nd["y"] = round(ys[i] * scale_r, 3)
+            nd["z"] = round(zs[i] * scale_r, 3)
+    else:
+        for i, nd in enumerate(nodes):
+            nd["x"] = xs[i]
+            nd["y"] = ys[i]
+            nd["z"] = zs[i]
     return nodes
 
 
@@ -537,6 +547,7 @@ def _svg_arc_path(cx: float, cy: float, r: float, a0: float, a1: float) -> str:
 def _render_ssr_3d_node_glyph(
     nd: Dict[str, Any],
     grad_id: str,
+    shades: Tuple[str, str, str, str],
 ) -> List[str]:
     """Render a role-distinct faceted 3D molecular SVG glyph with biochemical ring."""
     sx = float(nd["sx"])
@@ -544,11 +555,7 @@ def _render_ssr_3d_node_glyph(
     r = float(nd["sr"])
     hex_c = str(nd["color"])
     sev = str(nd.get("severity", "nominal"))
-
-    light_c = _interpolate_hex(hex_c, "#FFFFFF", 0.48)
-    bright_c = _interpolate_hex(hex_c, "#FFFFFF", 0.24)
-    deep_c = _interpolate_hex(hex_c, "#0D0E11", 0.26)
-    shadow_c = _interpolate_hex(hex_c, "#0D0E11", 0.48)
+    light_c, bright_c, deep_c, shadow_c = shades
 
     parts: List[str] = [
         f'<g class="node-3d-glyph" data-seq-id="{html.escape(str(nd["id"]))}" data-severity="{html.escape(sev)}">'
@@ -586,7 +593,7 @@ def _render_ssr_3d_node_glyph(
             f'fill="none" stroke="{hex_c}" stroke-width="1.5" stroke-opacity="0.46" '
             f'transform="rotate(-18 {sx:.1f} {sy:.1f})" />'
         )
-        # Faceted 6-plane octahedral crystal core
+        # Faceted 4-plane crystal core
         top = (sx, sy - r * 1.15)
         bot = (sx, sy + r * 1.15)
         lft = (sx - r * 0.98, sy)
@@ -744,12 +751,19 @@ def render_initial_3d_network_svg(
     defs: List[str] = ["<defs>"]
     unique_colors = sorted({str(nd["color"]) for nd in nodes_3d})
     sphere_grad_map: Dict[str, str] = {}
+    glyph_shades_map: Dict[str, Tuple[str, str, str, str]] = {}
     for c_idx, hex_c in enumerate(unique_colors):
         gid = f"init3dSphere{c_idx}"
         sphere_grad_map[hex_c] = gid
-        spec_c = _interpolate_hex(hex_c, "#FFFFFF", 0.58)
+        glyph_shades_map[hex_c] = (
+            interpolate_hex_color(hex_c, "#FFFFFF", 0.48),
+            interpolate_hex_color(hex_c, "#FFFFFF", 0.24),
+            interpolate_hex_color(hex_c, "#0D0E11", 0.26),
+            interpolate_hex_color(hex_c, "#0D0E11", 0.48),
+        )
+        spec_c = interpolate_hex_color(hex_c, "#FFFFFF", 0.58)
         mid_c = hex_c
-        shade_c = _interpolate_hex(hex_c, "#0D0E11", 0.42)
+        shade_c = interpolate_hex_color(hex_c, "#0D0E11", 0.42)
         defs.append(
             f'<radialGradient id="{gid}" cx="32%" cy="28%" r="72%">'
             f'<stop offset="0%" stop-color="{spec_c}" />'
@@ -761,7 +775,7 @@ def render_initial_3d_network_svg(
     projected: List[Dict[str, Any]] = []
     for nd in nodes_3d:
         sx, sy, z2, scale = _proj(float(nd["x"]), float(nd["y"]), float(nd["z"]))
-        fx, fy, _, fscale = _proj(float(nd["x"]), floor_y, float(nd["z"]))
+        fx, fy, _, _ = _proj(float(nd["x"]), floor_y, float(nd["z"]))
         len_ratio = (int(nd.get("length", min_len)) - min_len) / len_span
         base_r = 14.5 + len_ratio * 4.5
         projected.append(
@@ -774,37 +788,38 @@ def render_initial_3d_network_svg(
                 "depth": z2,
                 "scale": scale,
                 "sr": max(10.5, round(base_r * scale, 1)),
-                "fscale": fscale,
             }
         )
 
     # Collect above-threshold edges + nearest-neighbor tether for any otherwise-isolated node
     threshold = 15.0
     connected_counts = [0] * n
+    best_neighbor = [-1] * n
+    best_neighbor_id = [-1.0] * n
     edge_specs: List[Tuple[int, int, float, bool]] = []
     for i in range(n):
+        row = mat[i] if i < len(mat) else ()
         for j in range(i + 1, n):
-            ident = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 0.0
+            ident = float(row[j]) if j < len(row) else 0.0
             if ident >= threshold:
                 edge_specs.append((i, j, ident, False))
                 connected_counts[i] += 1
                 connected_counts[j] += 1
+            if ident > best_neighbor_id[i]:
+                best_neighbor_id[i], best_neighbor[i] = ident, j
+            if ident > best_neighbor_id[j]:
+                best_neighbor_id[j], best_neighbor[j] = ident, i
 
-    existing_pairs = {(min(a, b), max(a, b)) for a, b, _, _ in edge_specs}
-    for i in range(n):
-        if connected_counts[i] == 0 and n > 1:
-            best_j, best_id = -1, -1.0
-            for j in range(n):
-                if i == j:
-                    continue
-                val = float(mat[i][j]) if i < len(mat) and j < len(mat[i]) else 0.0
-                if val > best_id:
-                    best_id, best_j = val, j
-            if best_j >= 0:
-                pair_key = (min(i, best_j), max(i, best_j))
-                if pair_key not in existing_pairs:
-                    edge_specs.append((pair_key[0], pair_key[1], best_id, True))
-                    existing_pairs.add(pair_key)
+    if n > 1:
+        added_tethers: set[Tuple[int, int]] = set()
+        for i in range(n):
+            if connected_counts[i] > 0 or best_neighbor[i] < 0:
+                continue
+            j = best_neighbor[i]
+            pair_key = (i, j) if i < j else (j, i)
+            if pair_key not in added_tethers:
+                edge_specs.append((pair_key[0], pair_key[1], best_neighbor_id[i], True))
+                added_tethers.add(pair_key)
 
     edge_svg: List[str] = []
     edge_badge_svg: List[str] = []
@@ -936,8 +951,9 @@ def render_initial_3d_network_svg(
         return False
 
     for nd in sorted(projected, key=lambda item: item["depth"], reverse=True):
-        gid = sphere_grad_map.get(str(nd["color"]), "init3dSphere0")
-        glyph_svg.extend(_render_ssr_3d_node_glyph(nd, gid))
+        nd_color = str(nd["color"])
+        gid = sphere_grad_map.get(nd_color, "init3dSphere0")
+        glyph_svg.extend(_render_ssr_3d_node_glyph(nd, gid, glyph_shades_map[nd_color]))
 
         lbl = str(nd["label"])
         lbl_esc = html.escape(lbl)
@@ -975,7 +991,7 @@ def render_initial_3d_network_svg(
                 f'font-family="IBM Plex Mono, monospace">{lbl_esc}</text>'
             )
 
-    return "\n".join(defs + floor_svg + edge_svg + edge_badge_svg + glyph_svg + label_svg)
+    return "\n".join(itertools.chain(defs, floor_svg, edge_svg, edge_badge_svg, glyph_svg, label_svg))
 
 
 def _build_dashboard_css() -> str:
@@ -988,7 +1004,6 @@ def _build_dashboard_css() -> str:
   --border-color: #E7E5E4;
   --text-primary: #1C1917;
   --text-secondary: #787774;
-  --gridline-color: #E7E5E4;
   --row-hover: rgba(28, 25, 23, 0.028);
   --row-selected: rgba(13, 148, 136, 0.085);
 
@@ -1016,7 +1031,6 @@ def _build_dashboard_css() -> str:
   --border-color: #292A30;
   --text-primary: #ECE8E2;
   --text-secondary: #9A9895;
-  --gridline-color: #292A30;
   --row-hover: rgba(236, 232, 226, 0.035);
   --row-selected: rgba(13, 148, 136, 0.16);
 }
@@ -1497,16 +1511,6 @@ pre {
 .viewport-stage-matrix,
 .viewport-stage-tree {
   height: 380px;
-}
-
-.viewport-webgl-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  z-index: 0;
-  display: block;
-  pointer-events: none;
 }
 
 #homology-3d-viewport,
@@ -2065,15 +2069,6 @@ pre {
 }
 
 /* Sophisticated Topology Glyphs, Animated Homology Bonds & Tooltips */
-@keyframes edgeDashFlow {
-  from {
-    stroke-dashoffset: 28;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
 @keyframes reticleRotate {
   from {
     transform: rotate(0deg);
@@ -2081,10 +2076,6 @@ pre {
   to {
     transform: rotate(360deg);
   }
-}
-
-.edge-flow-active {
-  animation: edgeDashFlow 1.25s linear infinite;
 }
 
 .node-reticle-spin {
@@ -2095,8 +2086,6 @@ pre {
 
 .rel-map-node,
 .node-3d-glyph,
-.edge-2d-hit,
-.edge-3d-hit,
 .pim-tile-group {
   cursor: pointer;
 }
@@ -2137,16 +2126,6 @@ pre {
   color: var(--text-primary);
   font-weight: 600;
 }
-
-.viz-floating-tooltip .tt-bar {
-  display: flex;
-  height: 5px;
-  width: 100%;
-  border-radius: 3px;
-  overflow: hidden;
-  margin-top: 5px;
-  background-color: var(--border-color);
-}
 """.strip()
 
 
@@ -2180,6 +2159,19 @@ def _build_dashboard_js() -> str:
 
   let MSA = normalizePayload(JSON.parse(dataEl.textContent));
 
+  function buildPairwiseDetailMap(payload) {
+    const map = new Map();
+    const details = (payload.identity_matrices && payload.identity_matrices.pairwise_details) || [];
+    for (let i = 0; i < details.length; i++) {
+      const d = details[i];
+      map.set(d.seq_a + "\0" + d.seq_b, d);
+      map.set(d.seq_b + "\0" + d.seq_a, d);
+    }
+    return map;
+  }
+
+  let pairwiseDetailMap = buildPairwiseDetailMap(MSA);
+
   // Persistent UI State (preserved across live SSE updates & theme switches)
   const UIState = {
     themeMode: "system",
@@ -2189,7 +2181,6 @@ def _build_dashboard_js() -> str:
     cellSize: 18,
     highlightCol: null,
     highlightSeqId: null,
-    motifPattern: "",
     motifMatchedCols: new Set(),
     pimMetric: "global",
     cam3D: {
@@ -2199,8 +2190,6 @@ def _build_dashboard_js() -> str:
       panY: 0,
       zoom: 1.0,
       dragMode: "orbit",
-      renderer: "svg",
-      webglReady: false,
       autoRotate: false,
       mode: "network",
       edgeThreshold: 15,
@@ -2266,6 +2255,101 @@ def _build_dashboard_js() -> str:
 
   function safeNum(val, fallback) {
     return (typeof val === "number" && Number.isFinite(val)) ? val : fallback;
+  }
+
+  function matrixValue(mat, i, j, fallback) {
+    return mat && mat[i] ? safeNum(mat[i][j], fallback) : fallback;
+  }
+
+  function getActivePimMatrix(metricKey) {
+    const mats = MSA.identity_matrices || {};
+    if (metricKey === "coverage") return mats.coverage || mats.global || [];
+    if (metricKey === "overlap") return mats.overlap || mats.global || [];
+    if (metricKey === "external" && mats.external_pim) return mats.external_pim;
+    return mats.global || [];
+  }
+
+  function isSafeRelativeSseUrl(url) {
+    return typeof url === "string" && /^\/(?!\/)/.test(url);
+  }
+
+  const COMP_SERIES = [
+    ["hydrophobic", SEMANTIC_COLORS.teal],
+    ["polar", SEMANTIC_COLORS.emerald],
+    ["basic", SEMANTIC_COLORS.indigo],
+    ["acidic", SEMANTIC_COLORS.rose],
+    ["special", SEMANTIC_COLORS.amber]
+  ];
+
+  function buildCompositionRingSvg(cx, cy, radius, comp, gap, minSpan, opacity) {
+    const src = comp || {};
+    const vals = COMP_SERIES.map(function(entry) { return safeNum(src[entry[0]], 0); });
+    const total = vals.reduce(function(acc, v) { return acc + v; }, 0);
+    if (total <= 0) return "";
+    let ang = -Math.PI / 2.0;
+    const arcs = [];
+    for (let i = 0; i < COMP_SERIES.length; i++) {
+      const span = (vals[i] / total) * (2.0 * Math.PI);
+      if (span > minSpan) {
+        arcs.push('<path d="' + svgArcPath(cx, cy, radius, ang + gap * 0.5, ang + span - gap * 0.5) + '" fill="none" stroke="' + COMP_SERIES[i][1] + '" stroke-width="2" stroke-opacity="' + opacity + '" stroke-linecap="round" />');
+      }
+      ang += span;
+    }
+    return arcs.join("");
+  }
+
+  function formatCenterTransform(cx, cy, view) {
+    return "translate(" + (cx + view.panX).toFixed(1) + "," + (cy + view.panY).toFixed(1) + ") scale(" + view.zoom.toFixed(3) + ") translate(" + (-cx).toFixed(1) + "," + (-cy).toFixed(1) + ")";
+  }
+
+  function updateZoomHud(hudEl, zoom) {
+    if (hudEl) {
+      hudEl.textContent = Math.round(zoom * 100) + "% · " + zoomLodLabel(zoom);
+    }
+  }
+
+  function bindPanZoomViewport(opts) {
+    function setZoom(nextZoom) {
+      opts.state.zoom = Math.max(opts.minZoom, Math.min(opts.maxZoom, nextZoom));
+      opts.onChange();
+    }
+    function resetView() {
+      opts.state.zoom = 1.0;
+      opts.state.panX = 0;
+      opts.state.panY = 0;
+      if (opts.onReset) opts.onReset();
+      opts.onChange();
+    }
+    let panning = false;
+    let panX0 = 0;
+    let panY0 = 0;
+    opts.svg.addEventListener("mousedown", function(e) {
+      if (opts.shouldIgnoreDrag && opts.shouldIgnoreDrag(e)) return;
+      panning = true;
+      panX0 = e.clientX;
+      panY0 = e.clientY;
+    });
+    window.addEventListener("mousemove", function(e) {
+      if (!panning) return;
+      opts.state.panX += (e.clientX - panX0);
+      opts.state.panY += (e.clientY - panY0);
+      panX0 = e.clientX;
+      panY0 = e.clientY;
+      opts.onChange();
+    });
+    window.addEventListener("mouseup", function() {
+      panning = false;
+    });
+    opts.svg.addEventListener("wheel", function(e) {
+      e.preventDefault();
+      setZoom(opts.state.zoom * (e.deltaY < 0 ? opts.wheelIn : opts.wheelOut));
+    }, { passive: false });
+    if (opts.resetOnDblClick) {
+      opts.svg.addEventListener("dblclick", resetView);
+    }
+    if (opts.zoomInEl) opts.zoomInEl.addEventListener("click", function() { setZoom(opts.state.zoom * opts.btnFactor); });
+    if (opts.zoomOutEl) opts.zoomOutEl.addEventListener("click", function() { setZoom(opts.state.zoom / opts.btnFactor); });
+    if (opts.resetEl) opts.resetEl.addEventListener("click", resetView);
   }
 
   function csvCell(val) {
@@ -2349,7 +2433,7 @@ def _build_dashboard_js() -> str:
     return MSA.system_theme === "dark" ? "dark" : "light";
   }
 
-  function applyThemeMode(mode, persist) {
+  function syncThemeDom(mode) {
     const validMode = (mode === "light" || mode === "dark" || mode === "system") ? mode : "system";
     UIState.themeMode = validMode;
     UIState.resolvedTheme = (validMode === "system") ? resolveSystemTheme() : validMode;
@@ -2363,7 +2447,11 @@ def _build_dashboard_js() -> str:
         btn.setAttribute("aria-pressed", isActive ? "true" : "false");
       }
     });
+    return validMode;
+  }
 
+  function applyThemeMode(mode, persist) {
+    const validMode = syncThemeDom(mode);
     if (persist) {
       try {
         if (window.localStorage) {
@@ -2384,16 +2472,10 @@ def _build_dashboard_js() -> str:
       }
     } catch (e) {}
 
-    UIState.themeMode = initialMode;
-    UIState.resolvedTheme = (initialMode === "system") ? resolveSystemTheme() : initialMode;
-    document.documentElement.setAttribute("data-theme", UIState.resolvedTheme);
-
+    syncThemeDom(initialMode);
     ["light", "dark", "system"].forEach(function(m) {
       const btn = document.getElementById("theme-btn-" + m);
       if (btn) {
-        const isActive = (m === initialMode);
-        btn.classList.toggle("active", isActive);
-        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
         btn.addEventListener("click", function() {
           applyThemeMode(m, true);
         });
@@ -2573,7 +2655,8 @@ def _build_dashboard_js() -> str:
     const consPts = [];
     const areaPts = [];
     const entPts = [];
-    const log2_20 = 4.321928;
+    const invCircles = [];
+    const log2_20 = Math.log2(20);
     const cMin = Math.max(0, firstVis - 1);
     const cMax = Math.min(cols.length - 1, lastVis + 1);
 
@@ -2586,6 +2669,9 @@ def _build_dashboard_js() -> str:
       areaPts.push(cx + "," + cy);
       const normEnt = Math.min(1.0, safeNum(col.shannon_entropy, 0) / log2_20);
       entPts.push(cx + "," + yAt(normEnt).toFixed(1));
+      if (col.is_invariant) {
+        invCircles.push('<circle cx="' + cx + '" cy="' + cy + '" r="3.4" fill="' + SEMANTIC_COLORS.emerald + '" stroke="' + tokens.bgSurface + '" stroke-width="1" />');
+      }
     }
     if (cMax >= cMin) {
       areaPts.push(xAt(cMax).toFixed(1) + "," + (H - padB).toFixed(1));
@@ -2597,19 +2683,13 @@ def _build_dashboard_js() -> str:
     }
     parts.push('<polyline fill="none" stroke="' + SEMANTIC_COLORS.indigo + '" stroke-opacity="0.65" stroke-width="1.35" points="' + entPts.join(" ") + '" />');
     parts.push('<polyline fill="none" stroke="' + SEMANTIC_COLORS.teal + '" stroke-width="1.9" points="' + consPts.join(" ") + '" />');
-
-    for (let idx = cMin; idx <= cMax; idx++) {
-      const col = cols[idx];
-      if (col.is_invariant) {
-        parts.push('<circle cx="' + xAt(idx).toFixed(1) + '" cy="' + yAt(safeNum(col.conservation_score, 0)).toFixed(1) + '" r="3.4" fill="' + SEMANTIC_COLORS.emerald + '" stroke="' + tokens.bgSurface + '" stroke-width="1" />');
-      }
-    }
+    if (invCircles.length > 0) parts.push(invCircles.join(""));
 
     const mapped = (MSA.features && MSA.features.mapped_features) || [];
     mapped.forEach(function(feat) {
       if (feat.status === "mapped" && feat.alignment_column_index != null) {
         const fx = xAt(feat.alignment_column_index).toFixed(1);
-        const consVal = (typeof feat.column_conservation === "number" && Number.isFinite(feat.column_conservation)) ? feat.column_conservation : 1.0;
+        const consVal = safeNum(feat.column_conservation, 1.0);
         const fy = yAt(consVal).toFixed(1);
         parts.push('<line x1="' + fx + '" y1="' + padT + '" x2="' + fx + '" y2="' + (H - padB) + '" stroke="' + SEMANTIC_COLORS.rose + '" stroke-width="1.25" stroke-opacity="0.65" />');
         parts.push('<circle cx="' + fx + '" cy="' + fy + '" r="4.6" fill="' + SEMANTIC_COLORS.rose + '" stroke="' + tokens.bgSurface + '" stroke-width="1.5" />');
@@ -2735,96 +2815,100 @@ def _build_dashboard_js() -> str:
   const consensusTrackEl = document.getElementById("msa-consensus-track");
   const scrollViewportEl = document.getElementById("msa-scroll-viewport");
 
+  function handleDelegatedColClick(ev) {
+    const target = ev.target && ev.target.closest ? ev.target.closest("[data-col-index]") : null;
+    if (!target) return;
+    const colIdx = parseInt(target.getAttribute("data-col-index"), 10);
+    if (!isNaN(colIdx)) inspectColumn(colIdx, false);
+  }
+  if (consTrackEl) consTrackEl.addEventListener("click", handleDelegatedColClick);
+  if (consensusTrackEl) consensusTrackEl.addEventListener("click", handleDelegatedColClick);
+  if (seqTracksEl) seqTracksEl.addEventListener("click", handleDelegatedColClick);
+  if (seqLabelsEl) {
+    seqLabelsEl.addEventListener("click", function(ev) {
+      const row = ev.target && ev.target.closest ? ev.target.closest(".msa-seq-label-row") : null;
+      const seqId = row ? row.getAttribute("data-seq-id") : null;
+      if (seqId) toggleSequenceHighlight(seqId);
+    });
+  }
+
   function renderAlignmentTracks() {
     if (!seqLabelsEl || !rulerTrackEl || !consTrackEl || !seqTracksEl || !consensusTrackEl) return;
     const savedScrollLeft = scrollViewportEl ? scrollViewportEl.scrollLeft : 0;
     const stateMap = getNodeStateMap();
+    const cellAlpha = UIState.resolvedTheme === "dark" ? 0.28 : 0.20;
+    const cellBgCache = Object.create(null);
+    const consBgCache = Object.create(null);
 
-    seqLabelsEl.innerHTML = "";
-    rulerTrackEl.innerHTML = "";
-    consTrackEl.innerHTML = "";
-    seqTracksEl.innerHTML = "";
-    consensusTrackEl.innerHTML = "";
+    const rulerParts = [];
+    const consParts = [];
+    const consensusParts = [];
+    for (let c = 0; c < MSA.columns.length; c++) {
+      const col = MSA.columns[c];
+      let tickTxt = "";
+      if (col.position === 1 || col.position % 10 === 0) tickTxt = String(col.position);
+      else if (col.position % 5 === 0) tickTxt = ".";
+      rulerParts.push('<div class="msa-ruler-tick">' + tickTxt + "</div>");
 
-    MSA.columns.forEach(function(col) {
-      const tick = document.createElement("div");
-      tick.className = "msa-ruler-tick";
-      if (col.position === 1 || col.position % 10 === 0) {
-        tick.textContent = String(col.position);
-      } else if (col.position % 5 === 0) {
-        tick.textContent = ".";
-      }
-      rulerTrackEl.appendChild(tick);
-
-      const barWrap = document.createElement("div");
-      barWrap.className = "msa-cons-bar-wrapper";
-      barWrap.title = "Col " + col.position + " | Conservation: " + col.conservation_score.toFixed(3) + " | H: " + col.shannon_entropy.toFixed(3) + " bits";
-      barWrap.addEventListener("click", function() {
-        inspectColumn(col.index, false);
-      });
-
-      const bar = document.createElement("div");
-      bar.className = "msa-cons-bar";
       const hPx = Math.max(4, Math.round(col.conservation_score * 36));
-      bar.style.height = hPx + "px";
-      bar.style.backgroundColor = getConservationColor(col.conservation_score);
-      barWrap.appendChild(bar);
-      consTrackEl.appendChild(barWrap);
+      consParts.push(
+        '<div class="msa-cons-bar-wrapper" data-col-index="' + col.index + '" title="Col ' + col.position + " | Conservation: " + col.conservation_score.toFixed(3) + " | H: " + col.shannon_entropy.toFixed(3) + ' bits">' +
+          '<div class="msa-cons-bar" style="height:' + hPx + "px;background-color:" + getConservationColor(col.conservation_score) + ';"></div>' +
+        "</div>"
+      );
 
-      const consCell = document.createElement("div");
-      consCell.className = "msa-cell";
       const consChar = computeConsensusChar(col, UIState.consensusThreshold);
-      consCell.textContent = consChar;
+      let consStyle = "";
       if (consChar !== "-" && consChar !== "." && consChar !== "+") {
-        consCell.style.backgroundColor = hexToRgbaStr(getResidueColor(consChar, UIState.colorScheme), 0.18);
+        if (!consBgCache[consChar]) {
+          consBgCache[consChar] = hexToRgbaStr(getResidueColor(consChar, UIState.colorScheme), 0.18);
+        }
+        consStyle = ' style="background-color:' + consBgCache[consChar] + ';"';
       }
-      consCell.addEventListener("click", function() {
-        inspectColumn(col.index, false);
-      });
-      consensusTrackEl.appendChild(consCell);
-    });
+      consensusParts.push('<div class="msa-cell" data-col-index="' + col.index + '"' + consStyle + ">" + escapeHtml(consChar) + "</div>");
+    }
 
-    MSA.sequences.forEach(function(seqObj) {
+    const labelParts = [];
+    const trackParts = [];
+    for (let s = 0; s < MSA.sequences.length; s++) {
+      const seqObj = MSA.sequences[s];
       const st = stateMap[seqObj.id] || { color: SEMANTIC_COLORS.teal };
-      const labelRow = document.createElement("div");
-      labelRow.className = "msa-seq-label-row" + (UIState.highlightSeqId === seqObj.id ? " active-seq-row" : "");
-      labelRow.dataset.seqId = seqObj.id;
-      labelRow.title = seqObj.description;
-      labelRow.innerHTML =
-        "<span style=\"overflow:hidden;text-overflow:ellipsis;\"><i class=\"legend-swatch\" style=\"background:" + sanitizeColor(st.color, SEMANTIC_COLORS.teal) + ";margin-right:6px;\"></i>" + escapeHtml(seqObj.id) + "</span>" +
-        "<span style=\"color:var(--text-secondary);margin-left:6px;\">" + safeNum(seqObj.unaligned_length, 0) + "aa</span>";
-      labelRow.addEventListener("click", function() {
-        toggleSequenceHighlight(seqObj.id);
-      });
-      seqLabelsEl.appendChild(labelRow);
+      const activeCls = UIState.highlightSeqId === seqObj.id ? " active-seq-row" : "";
+      const escId = escapeHtml(seqObj.id);
+      labelParts.push(
+        '<div class="msa-seq-label-row' + activeCls + '" data-seq-id="' + escId + '" title="' + escapeHtml(seqObj.description) + '">' +
+          '<span style="overflow:hidden;text-overflow:ellipsis;"><i class="legend-swatch" style="background:' + sanitizeColor(st.color, SEMANTIC_COLORS.teal) + ';margin-right:6px;"></i>' + escId + "</span>" +
+          '<span style="color:var(--text-secondary);margin-left:6px;">' + safeNum(seqObj.unaligned_length, 0) + "aa</span>" +
+        "</div>"
+      );
 
-      const trackRow = document.createElement("div");
-      trackRow.className = "msa-seq-row" + (UIState.highlightSeqId === seqObj.id ? " active-seq-row" : "");
-      trackRow.dataset.seqId = seqObj.id;
-
+      const rowCells = ['<div class="msa-seq-row' + activeCls + '" data-seq-id="' + escId + '">'];
       const alignedStr = seqObj.aligned_sequence;
       for (let i = 0; i < alignedStr.length; i++) {
         const aa = alignedStr[i];
-        const cell = document.createElement("div");
         let cls = "msa-cell";
         if (UIState.highlightCol === i) cls += " highlighted-col";
         if (UIState.motifMatchedCols.has(i)) cls += " motif-match-cell";
-        cell.className = cls;
-        cell.dataset.colIndex = String(i);
-        cell.textContent = aa;
+        let styleAttr;
         if (aa !== "-" && aa !== ".") {
-          const hex = getResidueColor(aa, UIState.colorScheme);
-          cell.style.backgroundColor = hexToRgbaStr(hex, UIState.resolvedTheme === "dark" ? 0.28 : 0.20);
+          if (!cellBgCache[aa]) {
+            cellBgCache[aa] = hexToRgbaStr(getResidueColor(aa, UIState.colorScheme), cellAlpha);
+          }
+          styleAttr = ' style="background-color:' + cellBgCache[aa] + ';"';
         } else {
-          cell.style.color = "var(--text-secondary)";
+          styleAttr = ' style="color:var(--text-secondary);"';
         }
-        cell.addEventListener("click", function() {
-          inspectColumn(i, false);
-        });
-        trackRow.appendChild(cell);
+        rowCells.push('<div class="' + cls + '" data-col-index="' + i + '"' + styleAttr + ">" + escapeHtml(aa) + "</div>");
       }
-      seqTracksEl.appendChild(trackRow);
-    });
+      rowCells.push("</div>");
+      trackParts.push(rowCells.join(""));
+    }
+
+    rulerTrackEl.innerHTML = rulerParts.join("");
+    consTrackEl.innerHTML = consParts.join("");
+    consensusTrackEl.innerHTML = consensusParts.join("");
+    seqLabelsEl.innerHTML = labelParts.join("");
+    seqTracksEl.innerHTML = trackParts.join("");
 
     if (scrollViewportEl) {
       scrollViewportEl.scrollLeft = savedScrollLeft;
@@ -2870,7 +2954,7 @@ def _build_dashboard_js() -> str:
     renderConservationCoordinatePlot();
 
     if (scrollIntoView && scrollViewportEl) {
-      const cellPx = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--cell-size"), 10) || 18;
+      const cellPx = UIState.cellSize || 18;
       const targetLeft = Math.max(0, (colIdx * cellPx) - (scrollViewportEl.clientWidth / 2));
       scrollViewportEl.scrollTo({ left: targetLeft, behavior: "smooth" });
     }
@@ -2939,10 +3023,20 @@ def _build_dashboard_js() -> str:
   }
 
   // 5. Pairwise Identity Matrix (Interactive Vector SVG Heatmap with Zoom & Pan)
-  function updatePimHud() {
-    const hud = document.getElementById("pim-zoom-hud");
-    if (!hud) return;
-    hud.textContent = Math.round(UIState.pim.zoom * 100) + "% · " + zoomLodLabel(UIState.pim.zoom);
+  const PIM_WIDTH = 640;
+  const PIM_HEIGHT = 360;
+  let pimLastTileSize = 0;
+  let pimLastShowText = null;
+
+  function applyPimTransform() {
+    const world = document.getElementById("pim-world");
+    const showText = (pimLastTileSize * UIState.pim.zoom) >= 24;
+    if (!world || showText !== pimLastShowText) {
+      renderPimMatrix(UIState.pimMetric);
+      return;
+    }
+    world.setAttribute("transform", formatCenterTransform(PIM_WIDTH / 2, PIM_HEIGHT / 2, UIState.pim));
+    updateZoomHud(document.getElementById("pim-zoom-hud"), UIState.pim.zoom);
   }
 
   function renderPimScaleLegend() {
@@ -2963,7 +3057,6 @@ def _build_dashboard_js() -> str:
     const svg = document.getElementById("pim-heatmap-svg");
     const consValEl = document.getElementById("pim-conservation-index-val");
     const meanValEl = document.getElementById("pim-active-mean-val");
-    const tooltipEl = document.getElementById("pim-tooltip");
     if (!svg || !MSA.identity_matrices) return;
 
     renderPimScaleLegend();
@@ -2973,57 +3066,30 @@ def _build_dashboard_js() -> str:
     }
 
     const ids = MSA.identity_matrices.sequence_ids || [];
-    let matrix = MSA.identity_matrices.global || [];
-    if (UIState.pimMetric === "coverage") matrix = MSA.identity_matrices.coverage || matrix;
-    else if (UIState.pimMetric === "overlap") matrix = MSA.identity_matrices.overlap || matrix;
-    else if (UIState.pimMetric === "external" && MSA.identity_matrices.external_pim) {
-      matrix = MSA.identity_matrices.external_pim;
-    }
-
-    let offDiagSum = 0;
-    let offDiagCount = 0;
-    for (let i = 0; i < ids.length; i++) {
-      for (let j = 0; j < ids.length; j++) {
-        if (i !== j && matrix[i] && typeof matrix[i][j] === "number" && Number.isFinite(matrix[i][j])) {
-          offDiagSum += matrix[i][j];
-          offDiagCount++;
-        }
-      }
-    }
-    if (meanValEl) {
-      const meanPct = offDiagCount > 0 ? (offDiagSum / offDiagCount) : 100.0;
-      meanValEl.textContent = meanPct.toFixed(2) + "%";
-    }
-
+    const matrix = getActivePimMatrix(UIState.pimMetric);
     const tokens = getThemeTokens();
     const n = ids.length;
-    const W = 640;
-    const H = 360;
-    const padL = Math.min(180, Math.max(96, 130));
+    const padL = 130;
     const padT = 62;
     const padR = 16;
     const padB = 34;
-    const availW = Math.max(120, W - padL - padR);
-    const availH = Math.max(120, H - padT - padB);
+    const availW = Math.max(120, PIM_WIDTH - padL - padR);
+    const availH = Math.max(120, PIM_HEIGHT - padT - padB);
     const tileSize = Math.max(10, Math.min(54, Math.min(availW / Math.max(1, n), availH / Math.max(1, n))));
-    const gridW = tileSize * n;
-    const gridH = tileSize * n;
-    const originX = padL + Math.max(0, (availW - gridW) * 0.5);
-    const originY = padT + Math.max(0, (availH - gridH) * 0.5);
-
-    const cx = W / 2;
-    const cy = H / 2;
-    const tx = UIState.pim.panX;
-    const ty = UIState.pim.panY;
-    const k = UIState.pim.zoom;
+    const originX = padL + Math.max(0, (availW - tileSize * n) * 0.5);
+    const originY = padT + Math.max(0, (availH - tileSize * n) * 0.5);
+    const showCellText = (tileSize * UIState.pim.zoom) >= 24;
+    pimLastTileSize = tileSize;
+    pimLastShowText = showCellText;
 
     const parts = [
-      '<g id="pim-world" transform="translate(' + (cx + tx).toFixed(1) + ',' + (cy + ty).toFixed(1) + ') scale(' + k.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')">'
+      '<g id="pim-world" transform="' + formatCenterTransform(PIM_WIDTH / 2, PIM_HEIGHT / 2, UIState.pim) + '">'
     ];
 
     const lblFont = Math.max(7.5, Math.min(10.5, tileSize * 0.28)).toFixed(1);
     const valFont = Math.max(7.5, Math.min(11.0, tileSize * 0.30)).toFixed(1);
-    const showCellText = (tileSize * k) >= 24;
+    let offDiagSum = 0;
+    let offDiagCount = 0;
 
     for (let i = 0; i < n; i++) {
       const shortName = String(ids[i]).split("|").pop();
@@ -3047,12 +3113,19 @@ def _build_dashboard_js() -> str:
       );
 
       for (let j = 0; j < n; j++) {
-        const rawVal = (matrix[i] && typeof matrix[i][j] === "number" && Number.isFinite(matrix[i][j])) ? matrix[i][j] : 0.0;
+        const entry = matrix[i] ? matrix[i][j] : undefined;
+        const isFiniteNum = typeof entry === "number" && Number.isFinite(entry);
+        if (i !== j && isFiniteNum) {
+          offDiagSum += entry;
+          offDiagCount++;
+        }
+        const rawVal = isFiniteNum ? entry : 0.0;
         const cellStyle = getHeatmapCellStyle(rawVal);
         const x = originX + j * tileSize;
         const y = originY + i * tileSize;
-        const selBorder = (UIState.highlightSeqId === ids[i] || UIState.highlightSeqId === ids[j]) ? SEMANTIC_COLORS.amber : tokens.border;
-        const selStrokeW = (UIState.highlightSeqId === ids[i] || UIState.highlightSeqId === ids[j]) ? "1.4" : "0.7";
+        const isHighlighted = isRowSel || UIState.highlightSeqId === ids[j];
+        const selBorder = isHighlighted ? SEMANTIC_COLORS.amber : tokens.border;
+        const selStrokeW = isHighlighted ? "1.4" : "0.7";
         parts.push(
           '<g class="pim-tile-group" data-row="' + i + '" data-col="' + j + '">' +
             '<title>' + escapeHtml(ids[i]) + ' vs ' + escapeHtml(ids[j]) + ': ' + rawVal.toFixed(2) + '%</title>' +
@@ -3064,85 +3137,72 @@ def _build_dashboard_js() -> str:
     }
     parts.push("</g>");
 
-    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    if (meanValEl) {
+      const meanPct = offDiagCount > 0 ? (offDiagSum / offDiagCount) : 100.0;
+      meanValEl.textContent = meanPct.toFixed(2) + "%";
+    }
+    svg.setAttribute("viewBox", "0 0 " + PIM_WIDTH + " " + PIM_HEIGHT);
     svg.innerHTML = parts.join("");
-    updatePimHud();
-
-    svg.querySelectorAll(".pim-tile-group").forEach(function(tile) {
-      tile.addEventListener("mouseenter", function() {
-        const r = parseInt(tile.getAttribute("data-row"), 10);
-        const c = parseInt(tile.getAttribute("data-col"), 10);
-        const idA = ids[r];
-        const idB = ids[c];
-        const detail = (MSA.identity_matrices.pairwise_details || []).find(function(d) {
-          return (d.seq_a === idA && d.seq_b === idB) || (d.seq_a === idB && d.seq_b === idA);
-        });
-        if (tooltipEl) {
-          const valRC = (matrix[r] && typeof matrix[r][c] === "number" && Number.isFinite(matrix[r][c])) ? matrix[r][c] : 0.0;
-          if (r === c) {
-            const seqLen = (MSA.sequences && MSA.sequences[r]) ? safeNum(MSA.sequences[r].unaligned_length, 0) : 0;
-            tooltipEl.innerHTML = "<span class=\"mono-inline\" style=\"color:var(--text-primary);\">" + escapeHtml(idA) + " (Self Identity)</span> - 100.0% across " + seqLen + " residues.";
-          } else if (detail) {
-            tooltipEl.innerHTML =
-              "<span class=\"mono-inline\" style=\"color:var(--text-primary);\"><strong>" + escapeHtml(String(idA).split("|").pop()) + " &lt;-&gt; " + escapeHtml(String(idB).split("|").pop()) + "</strong></span> | " +
-              "<span class=\"mono-inline\">Matches: " + safeNum(detail.matches, 0) + "aa | Global: " + safeNum(detail.global_identity, 0).toFixed(2) + "% | Coverage: " + safeNum(detail.coverage_identity, 0).toFixed(2) + "% | Overlap: " + safeNum(detail.overlap_identity, 0).toFixed(2) + "% | Term Gaps: " + safeNum(detail.terminal_gaps, 0) + "</span>";
-          } else {
-            tooltipEl.innerHTML = "<span class=\"mono-inline\">" + escapeHtml(idA) + " vs " + escapeHtml(idB) + ": " + valRC.toFixed(2) + "%</span>";
-          }
-        }
-      });
-      tile.addEventListener("click", function(ev) {
-        ev.stopPropagation();
-        const r = parseInt(tile.getAttribute("data-row"), 10);
-        if (ids[r]) toggleSequenceHighlight(ids[r]);
-      });
-    });
+    updateZoomHud(document.getElementById("pim-zoom-hud"), UIState.pim.zoom);
   }
 
   function initPimControls() {
     const svg = document.getElementById("pim-heatmap-svg");
-    const zoomInBtn = document.getElementById("pim-zoom-in-btn");
-    const zoomOutBtn = document.getElementById("pim-zoom-out-btn");
-    const zoomFitBtn = document.getElementById("pim-zoom-fit-btn");
+    const tooltipEl = document.getElementById("pim-tooltip");
     if (!svg) return;
 
-    function setPimZoom(nextZoom) {
-      UIState.pim.zoom = Math.max(0.6, Math.min(3.5, nextZoom));
-      renderPimMatrix(UIState.pimMetric);
-    }
+    let lastTileKey = null;
+    svg.addEventListener("mouseover", function(ev) {
+      if (!tooltipEl || !MSA.identity_matrices) return;
+      const tile = ev.target && ev.target.closest ? ev.target.closest(".pim-tile-group") : null;
+      if (!tile) return;
+      const key = tile.getAttribute("data-row") + ":" + tile.getAttribute("data-col");
+      if (key === lastTileKey) return;
+      lastTileKey = key;
+      const r = parseInt(tile.getAttribute("data-row"), 10);
+      const c = parseInt(tile.getAttribute("data-col"), 10);
+      const ids = MSA.identity_matrices.sequence_ids || [];
+      const idA = ids[r];
+      const idB = ids[c];
+      if (r === c) {
+        const seqLen = (MSA.sequences && MSA.sequences[r]) ? safeNum(MSA.sequences[r].unaligned_length, 0) : 0;
+        tooltipEl.innerHTML = "<span class=\"mono-inline\" style=\"color:var(--text-primary);\">" + escapeHtml(idA) + " (Self Identity)</span> - 100.0% across " + seqLen + " residues.";
+        return;
+      }
+      const detail = pairwiseDetailMap.get(idA + "\0" + idB);
+      if (detail) {
+        tooltipEl.innerHTML =
+          "<span class=\"mono-inline\" style=\"color:var(--text-primary);\"><strong>" + escapeHtml(String(idA).split("|").pop()) + " &lt;-&gt; " + escapeHtml(String(idB).split("|").pop()) + "</strong></span> | " +
+          "<span class=\"mono-inline\">Matches: " + safeNum(detail.matches, 0) + "aa | Global: " + safeNum(detail.global_identity, 0).toFixed(2) + "% | Coverage: " + safeNum(detail.coverage_identity, 0).toFixed(2) + "% | Overlap: " + safeNum(detail.overlap_identity, 0).toFixed(2) + "% | Term Gaps: " + safeNum(detail.terminal_gaps, 0) + "</span>";
+        return;
+      }
+      const valRC = matrixValue(getActivePimMatrix(UIState.pimMetric), r, c, 0.0);
+      tooltipEl.innerHTML = "<span class=\"mono-inline\">" + escapeHtml(idA) + " vs " + escapeHtml(idB) + ": " + valRC.toFixed(2) + "%</span>";
+    });
+    svg.addEventListener("mouseleave", function() {
+      lastTileKey = null;
+    });
+    svg.addEventListener("click", function(ev) {
+      const tile = ev.target && ev.target.closest ? ev.target.closest(".pim-tile-group") : null;
+      if (!tile || !MSA.identity_matrices) return;
+      ev.stopPropagation();
+      const r = parseInt(tile.getAttribute("data-row"), 10);
+      const ids = MSA.identity_matrices.sequence_ids || [];
+      if (ids[r]) toggleSequenceHighlight(ids[r]);
+    });
 
-    let dragging = false;
-    let sx = 0;
-    let sy = 0;
-    svg.addEventListener("mousedown", function(e) {
-      dragging = true;
-      sx = e.clientX;
-      sy = e.clientY;
-    });
-    window.addEventListener("mousemove", function(e) {
-      if (!dragging) return;
-      UIState.pim.panX += (e.clientX - sx);
-      UIState.pim.panY += (e.clientY - sy);
-      sx = e.clientX;
-      sy = e.clientY;
-      renderPimMatrix(UIState.pimMetric);
-    });
-    window.addEventListener("mouseup", function() {
-      dragging = false;
-    });
-    svg.addEventListener("wheel", function(e) {
-      e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.12 : 0.88;
-      setPimZoom(UIState.pim.zoom * factor);
-    }, { passive: false });
-
-    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { setPimZoom(UIState.pim.zoom * 1.2); });
-    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { setPimZoom(UIState.pim.zoom / 1.2); });
-    if (zoomFitBtn) zoomFitBtn.addEventListener("click", function() {
-      UIState.pim.zoom = 1.0;
-      UIState.pim.panX = 0;
-      UIState.pim.panY = 0;
-      renderPimMatrix(UIState.pimMetric);
+    bindPanZoomViewport({
+      svg: svg,
+      state: UIState.pim,
+      minZoom: 0.6,
+      maxZoom: 3.5,
+      wheelIn: 1.12,
+      wheelOut: 0.88,
+      btnFactor: 1.2,
+      zoomInEl: document.getElementById("pim-zoom-in-btn"),
+      zoomOutEl: document.getElementById("pim-zoom-out-btn"),
+      resetEl: document.getElementById("pim-zoom-fit-btn"),
+      onChange: applyPimTransform
     });
   }
 
@@ -3195,14 +3255,12 @@ def _build_dashboard_js() -> str:
     });
   }
 
-  // 7. 3D Structural Data Diagram (Shaded SVG 3D + Optional WebGL Backdrop, Orbit/Pan/Zoom)
+  // 7. 3D Structural Data Diagram (Shaded SVG 3D, Orbit/Pan/Zoom)
   function init3DStructuralDiagram() {
     const svgViewport = document.getElementById("homology-3d-viewport");
     const stageEl = document.getElementById("homology-3d-stage");
-    const glCanvas = document.getElementById("homology-3d-canvas");
     const tooltipEl = document.getElementById("homology-3d-tooltip");
     const zoomHud = document.getElementById("zoom-3d-hud");
-    const rendererBtn = document.getElementById("renderer-3d-mode-label");
     if (!svgViewport) return;
 
     const modeSelect = document.getElementById("view-3d-mode-select");
@@ -3217,27 +3275,6 @@ def _build_dashboard_js() -> str:
 
     const W = 640;
     const H = 440;
-    let glCtx = null;
-    if (glCanvas && typeof glCanvas.getContext === "function") {
-      try {
-        glCtx = glCanvas.getContext("webgl") || glCanvas.getContext("experimental-webgl");
-      } catch (e) {
-        glCtx = null;
-      }
-    }
-    UIState.cam3D.webglReady = Boolean(glCtx);
-    UIState.cam3D.renderer = glCtx ? "webgl" : "svg";
-
-    function updateRendererButton() {
-      if (!rendererBtn) return;
-      if (UIState.cam3D.renderer === "webgl" && UIState.cam3D.webglReady) {
-        rendererBtn.textContent = "WebGL 3D";
-        if (glCanvas) glCanvas.style.display = "block";
-      } else {
-        rendererBtn.textContent = "Shaded SVG 3D";
-        if (glCanvas) glCanvas.style.display = "none";
-      }
-    }
 
     function updateDragModeButtons() {
       const isOrbit = UIState.cam3D.dragMode === "orbit";
@@ -3251,44 +3288,20 @@ def _build_dashboard_js() -> str:
       }
     }
 
-    function update3DHud() {
-      if (zoomHud) {
-        zoomHud.textContent = Math.round(UIState.cam3D.zoom * 100) + "% · " + zoomLodLabel(UIState.cam3D.zoom);
-      }
-    }
-
-    function renderWebGLBackdrop(tokens) {
-      if (!glCtx || !glCanvas || UIState.cam3D.renderer !== "webgl") return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const cw = Math.max(1, Math.round((glCanvas.clientWidth || W) * dpr));
-      const ch = Math.max(1, Math.round((glCanvas.clientHeight || H) * dpr));
-      if (glCanvas.width !== cw || glCanvas.height !== ch) {
-        glCanvas.width = cw;
-        glCanvas.height = ch;
-      }
-      glCtx.viewport(0, 0, cw, ch);
-      const bg = hexToRgb(tokens.bgSurface);
-      glCtx.clearColor(bg.r / 255.0, bg.g / 255.0, bg.b / 255.0, 1.0);
-      glCtx.clear(glCtx.COLOR_BUFFER_BIT);
-    }
-
-    updateRendererButton();
     updateDragModeButtons();
 
     let animFrameId = null;
+    let cosY = 1;
+    let sinY = 0;
+    let cosX = 1;
+    let sinX = 0;
+    let fov = 440.0;
 
     function project3D(x, y, z) {
-      const cosY = Math.cos(UIState.cam3D.rotY);
-      const sinY = Math.sin(UIState.cam3D.rotY);
       const x1 = x * cosY - z * sinY;
       const z1 = z * cosY + x * sinY;
-
-      const cosX = Math.cos(UIState.cam3D.rotX);
-      const sinX = Math.sin(UIState.cam3D.rotX);
       const y2 = y * cosX - z1 * sinX;
       const z2 = z1 * cosX + y * sinX;
-
-      const fov = 440.0 * UIState.cam3D.zoom;
       const scale = fov / Math.max(90.0, 480.0 + z2);
       return {
         sx: W / 2.0 + UIState.cam3D.panX + x1 * scale,
@@ -3304,10 +3317,6 @@ def _build_dashboard_js() -> str:
       const r = nd.sr;
       const hexC = sanitizeColor(nd.color, SEMANTIC_COLORS.teal);
       const sev = sanitizeSeverity(nd.severity);
-      const lightC = interpolateHex(hexC, "#FFFFFF", 0.48);
-      const brightC = interpolateHex(hexC, "#FFFFFF", 0.24);
-      const deepC = interpolateHex(hexC, "#0D0E11", 0.26);
-      const shadowC = interpolateHex(hexC, "#0D0E11", 0.48);
       const isSel = (UIState.highlightSeqId === nd.id);
       const strokeEdge = isSel ? SEMANTIC_COLORS.amber : tokens.bgSurface;
       const out = ['<g class="node-3d-glyph" data-seq-id="' + escapeHtml(nd.id) + '" data-severity="' + sev + '">'];
@@ -3316,29 +3325,13 @@ def _build_dashboard_js() -> str:
         out.push('<circle class="node-reticle-spin" cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="' + (r + 9).toFixed(1) + '" fill="none" stroke="' + SEMANTIC_COLORS.amber + '" stroke-width="1.6" stroke-dasharray="5 3" />');
       }
 
-      const comp = nd.composition_pct || {};
-      const compItems = [
-        [safeNum(comp.hydrophobic, 0), SEMANTIC_COLORS.teal],
-        [safeNum(comp.polar, 0), SEMANTIC_COLORS.emerald],
-        [safeNum(comp.basic, 0), SEMANTIC_COLORS.indigo],
-        [safeNum(comp.acidic, 0), SEMANTIC_COLORS.rose],
-        [safeNum(comp.special, 0), SEMANTIC_COLORS.amber]
-      ];
-      const compTot = compItems.reduce(function(acc, it) { return acc + it[0]; }, 0);
-      if (compTot > 0) {
-        const ringR = r + 4.8;
-        let ang = -Math.PI / 2.0;
-        const gap = 0.06;
-        compItems.forEach(function(it) {
-          const span = (it[0] / compTot) * (2.0 * Math.PI);
-          if (span > gap * 1.4) {
-            out.push('<path d="' + svgArcPath(sx, sy, ringR, ang + gap * 0.5, ang + span - gap * 0.5) + '" fill="none" stroke="' + it[1] + '" stroke-width="2.0" stroke-opacity="0.78" stroke-linecap="round" />');
-          }
-          ang += span;
-        });
-      }
+      const ringSvg = buildCompositionRingSvg(sx, sy, r + 4.8, nd.composition_pct, 0.06, 0.084, "0.78");
+      if (ringSvg) out.push(ringSvg);
 
       if (sev === "validated") {
+        const lightC = interpolateHex(hexC, "#FFFFFF", 0.48);
+        const brightC = interpolateHex(hexC, "#FFFFFF", 0.24);
+        const deepC = interpolateHex(hexC, "#0D0E11", 0.26);
         const rxO = r * 1.52;
         const ryO = r * 0.50;
         out.push('<ellipse cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" rx="' + rxO.toFixed(1) + '" ry="' + ryO.toFixed(1) + '" fill="none" stroke="' + hexC + '" stroke-width="1.5" stroke-opacity="0.58" transform="rotate(-18 ' + sx.toFixed(1) + ' ' + sy.toFixed(1) + ')" />');
@@ -3371,6 +3364,7 @@ def _build_dashboard_js() -> str:
         }
         out.push('<polygon points="' + sPts.join(" ") + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.2" : "1.3") + '" stroke-linejoin="round" />');
       } else {
+        const lightC = interpolateHex(hexC, "#FFFFFF", 0.48);
         out.push('<circle cx="' + sx.toFixed(1) + '" cy="' + sy.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="url(#' + gradId + ')" stroke="' + strokeEdge + '" stroke-width="' + (isSel ? "2.4" : "1.5") + '" />');
         out.push('<path d="M ' + (sx - r * 0.88).toFixed(1) + ' ' + (sy + r * 0.14).toFixed(1) + ' Q ' + sx.toFixed(1) + ' ' + (sy - r * 0.54).toFixed(1) + ' ' + (sx + r * 0.88).toFixed(1) + ' ' + (sy - r * 0.12).toFixed(1) + '" fill="none" stroke="' + lightC + '" stroke-width="' + Math.max(1.8, r * 0.2).toFixed(1) + '" stroke-opacity="0.72" stroke-linecap="round" />');
       }
@@ -3382,7 +3376,11 @@ def _build_dashboard_js() -> str:
 
     function renderFrame() {
       const tokens = getThemeTokens();
-      renderWebGLBackdrop(tokens);
+      cosY = Math.cos(UIState.cam3D.rotY);
+      sinY = Math.sin(UIState.cam3D.rotY);
+      cosX = Math.cos(UIState.cam3D.rotX);
+      sinX = Math.sin(UIState.cam3D.rotX);
+      fov = 440.0 * UIState.cam3D.zoom;
       svgViewport.setAttribute("viewBox", "0 0 " + W + " " + H);
 
       const svgEls = [];
@@ -3438,7 +3436,7 @@ def _build_dashboard_js() -> str:
         const badgeParts = [];
         for (let i = 0; i < n; i++) {
           for (let j = i + 1; j < n; j++) {
-            const ident = (mat[i] && typeof mat[i][j] === "number" && Number.isFinite(mat[i][j])) ? mat[i][j] : 0;
+            const ident = matrixValue(mat, i, j, 0);
             if (ident < UIState.cam3D.edgeThreshold) continue;
             const pI = projectedNodesCache[i];
             const pJ = projectedNodesCache[j];
@@ -3537,7 +3535,7 @@ def _build_dashboard_js() -> str:
       }
 
       svgViewport.innerHTML = svgEls.join("");
-      update3DHud();
+      updateZoomHud(zoomHud, UIState.cam3D.zoom);
     }
 
     function hitTest3DNode(clientX, clientY) {
@@ -3548,7 +3546,8 @@ def _build_dashboard_js() -> str:
         const nd = projectedNodesCache[i];
         const dx = mx - nd.sx;
         const dy = my - nd.sy;
-        if (Math.sqrt(dx * dx + dy * dy) <= nd.sr + 8) return nd;
+        const hitR = nd.sr + 8;
+        if (dx * dx + dy * dy <= hitR * hitR) return nd;
       }
       return null;
     }
@@ -3603,26 +3602,33 @@ def _build_dashboard_js() -> str:
       UIState.cam3D.isDragging = false;
     });
 
+    let lastHovered3DId = null;
     svgViewport.addEventListener("mousemove", function(e) {
       if (!tooltipEl || !stageEl || UIState.cam3D.isDragging || UIState.cam3D.mode !== "network") {
+        lastHovered3DId = null;
         if (tooltipEl) tooltipEl.classList.add("hidden");
         return;
       }
       const hit = hitTest3DNode(e.clientX, e.clientY);
       if (!hit) {
+        lastHovered3DId = null;
         tooltipEl.classList.add("hidden");
         return;
       }
-      tooltipEl.innerHTML =
-        "<div class=\"tt-head\"><span>" + escapeHtml(hit.label) + "</span><span>" + escapeHtml(hit.category) + "</span></div>" +
-        "<div class=\"tt-row\"><span>ID</span><strong>" + escapeHtml(hit.id) + "</strong></div>" +
-        "<div class=\"tt-row\"><span>Length / GRAVY</span><strong>" + hit.length + "aa / " + hit.gravy_hydropathy.toFixed(2) + "</strong></div>" +
-        "<div class=\"tt-row\"><span>Max Identity</span><strong>" + hit.max_pairwise_identity.toFixed(1) + "%</strong></div>";
-      tooltipEl.classList.remove("hidden");
+      if (hit.id !== lastHovered3DId) {
+        lastHovered3DId = hit.id;
+        tooltipEl.innerHTML =
+          "<div class=\"tt-head\"><span>" + escapeHtml(hit.label) + "</span><span>" + escapeHtml(hit.category) + "</span></div>" +
+          "<div class=\"tt-row\"><span>ID</span><strong>" + escapeHtml(hit.id) + "</strong></div>" +
+          "<div class=\"tt-row\"><span>Length / GRAVY</span><strong>" + hit.length + "aa / " + hit.gravy_hydropathy.toFixed(2) + "</strong></div>" +
+          "<div class=\"tt-row\"><span>Max Identity</span><strong>" + hit.max_pairwise_identity.toFixed(1) + "%</strong></div>";
+        tooltipEl.classList.remove("hidden");
+      }
       positionFloatingTooltip(tooltipEl, stageEl, e.clientX, e.clientY);
     });
 
     svgViewport.addEventListener("mouseleave", function() {
+      lastHovered3DId = null;
       if (tooltipEl) tooltipEl.classList.add("hidden");
     });
 
@@ -3669,17 +3675,6 @@ def _build_dashboard_js() -> str:
     }
     if (zoomInBtn) zoomInBtn.addEventListener("click", function() { set3DZoom(UIState.cam3D.zoom * 1.18); });
     if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { set3DZoom(UIState.cam3D.zoom / 1.18); });
-    if (rendererBtn) {
-      rendererBtn.addEventListener("click", function() {
-        if (UIState.cam3D.webglReady) {
-          UIState.cam3D.renderer = (UIState.cam3D.renderer === "webgl") ? "svg" : "webgl";
-        } else {
-          UIState.cam3D.renderer = "svg";
-        }
-        updateRendererButton();
-        renderFrame();
-      });
-    }
     if (autoRotBtn) {
       autoRotBtn.addEventListener("click", function() {
         UIState.cam3D.autoRotate = !UIState.cam3D.autoRotate;
@@ -3720,10 +3715,12 @@ def _build_dashboard_js() -> str:
     const H = 440;
     let nodes2D = [];
 
-    function update2DHud() {
-      if (zoomHud) {
-        zoomHud.textContent = Math.round(UIState.map2D.zoom * 100) + "% · " + zoomLodLabel(UIState.map2D.zoom);
+    function apply2DTransform() {
+      const world = document.getElementById("rel-map-world");
+      if (world) {
+        world.setAttribute("transform", formatCenterTransform(W / 2, H / 2, UIState.map2D));
       }
+      updateZoomHud(zoomHud, UIState.map2D.zoom);
     }
 
     function computeDeterministic2DLayout() {
@@ -3762,7 +3759,7 @@ def _build_dashboard_js() -> str:
             nodes2D[j].vx += (dx / d) * rep;
             nodes2D[j].vy += (dy / d) * rep;
 
-            const ident = (mat[i] && typeof mat[i][j] === "number" && Number.isFinite(mat[i][j])) ? mat[i][j] : 18.0;
+            const ident = matrixValue(mat, i, j, 18.0);
             const target = Math.max(78.0, 215.0 - ident * 1.4);
             const attr = (d - target) * 0.022;
             nodes2D[i].vx += (dx / d) * attr;
@@ -3784,23 +3781,19 @@ def _build_dashboard_js() -> str:
 
     let draggedNode = null;
     let nodeDragMoved = false;
+    let dragX = 0;
+    let dragY = 0;
 
     function drawMap() {
       const tokens = getThemeTokens();
       const mat = MSA.identity_matrices.coverage || MSA.identity_matrices.global || [];
       svg.setAttribute("viewBox", "0 0 " + W + " " + H);
 
-      const tx = UIState.map2D.panX;
-      const ty = UIState.map2D.panY;
-      const k = UIState.map2D.zoom;
-      const cx = W / 2;
-      const cy = H / 2;
-
       const defs = ["<defs>"];
       const edgeEls = [];
       for (let i = 0; i < nodes2D.length; i++) {
         for (let j = i + 1; j < nodes2D.length; j++) {
-          const ident = (mat[i] && typeof mat[i][j] === "number" && Number.isFinite(mat[i][j])) ? mat[i][j] : 0;
+          const ident = matrixValue(mat, i, j, 0);
           if (ident < UIState.map2D.edgeThreshold) continue;
           const nA = nodes2D[i];
           const nB = nodes2D[j];
@@ -3826,7 +3819,7 @@ def _build_dashboard_js() -> str:
 
       const els = [
         defs.join(""),
-        '<g transform="translate(' + (cx + tx).toFixed(1) + ',' + (cy + ty).toFixed(1) + ') scale(' + k.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')">',
+        '<g id="rel-map-world" transform="' + formatCenterTransform(W / 2, H / 2, UIState.map2D) + '">',
         edgeEls.join("")
       ];
 
@@ -3834,26 +3827,7 @@ def _build_dashboard_js() -> str:
         const isSel = (UIState.highlightSeqId === nd.id);
         const r = isSel ? 13 : 11;
         const ring = isSel ? SEMANTIC_COLORS.amber : tokens.bgSurface;
-        const comp = nd.composition_pct || {};
-        const compItems = [
-          [safeNum(comp.hydrophobic, 0), SEMANTIC_COLORS.teal],
-          [safeNum(comp.polar, 0), SEMANTIC_COLORS.emerald],
-          [safeNum(comp.basic, 0), SEMANTIC_COLORS.indigo],
-          [safeNum(comp.acidic, 0), SEMANTIC_COLORS.rose],
-          [safeNum(comp.special, 0), SEMANTIC_COLORS.amber]
-        ];
-        const compTot = compItems.reduce(function(acc, it) { return acc + it[0]; }, 0);
-        let ringSvg = "";
-        if (compTot > 0) {
-          let ang = -Math.PI / 2;
-          compItems.forEach(function(it) {
-            const span = (it[0] / compTot) * (2.0 * Math.PI);
-            if (span > 0.1) {
-              ringSvg += '<path d="' + svgArcPath(nd.x, nd.y, r + 4, ang + 0.03, ang + span - 0.03) + '" fill="none" stroke="' + it[1] + '" stroke-width="2" stroke-opacity="0.80" stroke-linecap="round" />';
-            }
-            ang += span;
-          });
-        }
+        const ringSvg = buildCompositionRingSvg(nd.x, nd.y, r + 4, nd.composition_pct, 0.06, 0.1, "0.80");
         els.push(
           '<g class="rel-map-node" data-node-idx="' + nIdx + '" data-seq-id="' + escapeHtml(nd.id) + '" style="cursor:pointer;">' +
             ringSvg +
@@ -3865,44 +3839,7 @@ def _build_dashboard_js() -> str:
 
       els.push("</g>");
       svg.innerHTML = els.join("");
-      update2DHud();
-
-      svg.querySelectorAll(".rel-map-node").forEach(function(g) {
-        g.addEventListener("mousedown", function(ev) {
-          ev.stopPropagation();
-          const idx = parseInt(g.getAttribute("data-node-idx"), 10);
-          draggedNode = nodes2D[idx] || null;
-          nodeDragMoved = false;
-          sx = ev.clientX;
-          sy = ev.clientY;
-        });
-        g.addEventListener("mouseenter", function(ev) {
-          if (!tooltipEl || !stageEl) return;
-          const idx = parseInt(g.getAttribute("data-node-idx"), 10);
-          const nd = nodes2D[idx];
-          if (!nd) return;
-          tooltipEl.innerHTML =
-            "<div class=\"tt-head\"><span>" + escapeHtml(nd.label) + "</span><span>" + escapeHtml(nd.category) + "</span></div>" +
-            "<div class=\"tt-row\"><span>ID</span><strong>" + escapeHtml(nd.id) + "</strong></div>" +
-            "<div class=\"tt-row\"><span>Max Identity</span><strong>" + nd.max_pairwise_identity.toFixed(1) + "%</strong></div>";
-          tooltipEl.classList.remove("hidden");
-          positionFloatingTooltip(tooltipEl, stageEl, ev.clientX, ev.clientY);
-        });
-        g.addEventListener("mousemove", function(ev) {
-          if (tooltipEl && stageEl && !tooltipEl.classList.contains("hidden")) {
-            positionFloatingTooltip(tooltipEl, stageEl, ev.clientX, ev.clientY);
-          }
-        });
-        g.addEventListener("mouseleave", function() {
-          if (tooltipEl) tooltipEl.classList.add("hidden");
-        });
-        g.addEventListener("click", function(ev) {
-          ev.stopPropagation();
-          if (nodeDragMoved) return;
-          const id = g.getAttribute("data-seq-id");
-          if (id) toggleSequenceHighlight(id);
-        });
-      });
+      updateZoomHud(zoomHud, UIState.map2D.zoom);
     }
 
     request2DMapRedraw = function(recompute) {
@@ -3910,67 +3847,92 @@ def _build_dashboard_js() -> str:
       drawMap();
     };
 
-    let panning = false;
-    let sx = 0;
-    let sy = 0;
-    svg.addEventListener("mousedown", function(e) {
-      if (e.target.closest && e.target.closest(".rel-map-node")) return;
-      panning = true;
-      sx = e.clientX;
-      sy = e.clientY;
+    let lastHoveredNodeIdx = -1;
+    svg.addEventListener("mousedown", function(ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".rel-map-node") : null;
+      if (!nodeEl) return;
+      ev.stopPropagation();
+      draggedNode = nodes2D[parseInt(nodeEl.getAttribute("data-node-idx"), 10)] || null;
+      nodeDragMoved = false;
+      dragX = ev.clientX;
+      dragY = ev.clientY;
+    });
+    svg.addEventListener("mouseover", function(ev) {
+      if (!tooltipEl || !stageEl) return;
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".rel-map-node") : null;
+      if (!nodeEl) return;
+      const idx = parseInt(nodeEl.getAttribute("data-node-idx"), 10);
+      const nd = nodes2D[idx];
+      if (!nd || idx === lastHoveredNodeIdx) return;
+      lastHoveredNodeIdx = idx;
+      tooltipEl.innerHTML =
+        "<div class=\"tt-head\"><span>" + escapeHtml(nd.label) + "</span><span>" + escapeHtml(nd.category) + "</span></div>" +
+        "<div class=\"tt-row\"><span>ID</span><strong>" + escapeHtml(nd.id) + "</strong></div>" +
+        "<div class=\"tt-row\"><span>Max Identity</span><strong>" + nd.max_pairwise_identity.toFixed(1) + "%</strong></div>";
+      tooltipEl.classList.remove("hidden");
+      positionFloatingTooltip(tooltipEl, stageEl, ev.clientX, ev.clientY);
+    });
+    svg.addEventListener("mousemove", function(ev) {
+      if (tooltipEl && stageEl && !tooltipEl.classList.contains("hidden")) {
+        positionFloatingTooltip(tooltipEl, stageEl, ev.clientX, ev.clientY);
+      }
+    });
+    svg.addEventListener("mouseout", function(ev) {
+      const fromNode = ev.target && ev.target.closest ? ev.target.closest(".rel-map-node") : null;
+      const toNode = ev.relatedTarget && ev.relatedTarget.closest ? ev.relatedTarget.closest(".rel-map-node") : null;
+      if (fromNode && fromNode !== toNode) {
+        lastHoveredNodeIdx = -1;
+        if (tooltipEl) tooltipEl.classList.add("hidden");
+      }
+    });
+    svg.addEventListener("click", function(ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".rel-map-node") : null;
+      if (!nodeEl || nodeDragMoved) return;
+      ev.stopPropagation();
+      const id = nodeEl.getAttribute("data-seq-id");
+      if (id) toggleSequenceHighlight(id);
     });
     window.addEventListener("mousemove", function(e) {
-      if (draggedNode) {
-        const dx = e.clientX - sx;
-        const dy = e.clientY - sy;
-        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) nodeDragMoved = true;
-        const rect = svg.getBoundingClientRect();
-        const scaleX = W / Math.max(1, rect.width) / UIState.map2D.zoom;
-        const scaleY = H / Math.max(1, rect.height) / UIState.map2D.zoom;
-        draggedNode.x += dx * scaleX;
-        draggedNode.y += dy * scaleY;
-        sx = e.clientX;
-        sy = e.clientY;
-        drawMap();
-        return;
-      }
-      if (!panning) return;
-      UIState.map2D.panX += (e.clientX - sx);
-      UIState.map2D.panY += (e.clientY - sy);
-      sx = e.clientX;
-      sy = e.clientY;
+      if (!draggedNode) return;
+      const dx = e.clientX - dragX;
+      const dy = e.clientY - dragY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) nodeDragMoved = true;
+      const rect = svg.getBoundingClientRect();
+      draggedNode.x += dx * (W / Math.max(1, rect.width) / UIState.map2D.zoom);
+      draggedNode.y += dy * (H / Math.max(1, rect.height) / UIState.map2D.zoom);
+      dragX = e.clientX;
+      dragY = e.clientY;
       drawMap();
     });
     window.addEventListener("mouseup", function() {
-      panning = false;
       draggedNode = null;
     });
 
-    function set2DZoom(nextZoom) {
-      UIState.map2D.zoom = Math.max(0.55, Math.min(2.8, nextZoom));
-      drawMap();
-    }
-
-    svg.addEventListener("wheel", function(e) {
-      e.preventDefault();
-      set2DZoom(UIState.map2D.zoom * (e.deltaY < 0 ? 1.10 : 0.90));
-    }, { passive: false });
+    bindPanZoomViewport({
+      svg: svg,
+      state: UIState.map2D,
+      minZoom: 0.55,
+      maxZoom: 2.8,
+      wheelIn: 1.10,
+      wheelOut: 0.90,
+      btnFactor: 1.18,
+      zoomInEl: zoomInBtn,
+      zoomOutEl: zoomOutBtn,
+      resetEl: resetBtn,
+      shouldIgnoreDrag: function(e) {
+        return Boolean(e.target && e.target.closest && e.target.closest(".rel-map-node"));
+      },
+      onReset: function() {
+        computeDeterministic2DLayout();
+        drawMap();
+      },
+      onChange: apply2DTransform
+    });
 
     if (threshSlider) {
       threshSlider.addEventListener("input", function(e) {
         UIState.map2D.edgeThreshold = parseInt(e.target.value, 10);
         if (threshVal) threshVal.textContent = UIState.map2D.edgeThreshold + "%";
-        drawMap();
-      });
-    }
-    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { set2DZoom(UIState.map2D.zoom * 1.18); });
-    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { set2DZoom(UIState.map2D.zoom / 1.18); });
-    if (resetBtn) {
-      resetBtn.addEventListener("click", function() {
-        UIState.map2D.panX = 0;
-        UIState.map2D.panY = 0;
-        UIState.map2D.zoom = 1.0;
-        computeDeterministic2DLayout();
         drawMap();
       });
     }
@@ -3983,26 +3945,16 @@ def _build_dashboard_js() -> str:
     const svg = document.getElementById("phylotree-svg");
     const world = document.getElementById("phylotree-world");
     const styleSelect = document.getElementById("tree-style-select");
-    const zoomInBtn = document.getElementById("tree-zoom-in-btn");
-    const zoomOutBtn = document.getElementById("tree-zoom-out-btn");
-    const zoomFitBtn = document.getElementById("tree-zoom-fit-btn");
     const zoomHud = document.getElementById("tree-zoom-hud");
     if (!svg || !world) return;
 
+    const vb = (svg.getAttribute("viewBox") || "0 0 640 360").split(/\s+/).map(parseFloat);
+    const centerX = (vb[2] || 640) * 0.5;
+    const centerY = (vb[3] || 360) * 0.5;
+
     function applyTreeTransform() {
-      const vb = (svg.getAttribute("viewBox") || "0 0 640 360").split(/\s+/).map(parseFloat);
-      const cx = (vb[2] || 640) * 0.5;
-      const cy = (vb[3] || 360) * 0.5;
-      const tx = UIState.tree.panX;
-      const ty = UIState.tree.panY;
-      const k = UIState.tree.zoom;
-      world.setAttribute(
-        "transform",
-        "translate(" + (cx + tx).toFixed(1) + "," + (cy + ty).toFixed(1) + ") scale(" + k.toFixed(3) + ") translate(" + (-cx).toFixed(1) + "," + (-cy).toFixed(1) + ")"
-      );
-      if (zoomHud) {
-        zoomHud.textContent = Math.round(k * 100) + "% · " + zoomLodLabel(k);
-      }
+      world.setAttribute("transform", formatCenterTransform(centerX, centerY, UIState.tree));
+      updateZoomHud(zoomHud, UIState.tree.zoom);
     }
 
     function applyTreeStyle(style) {
@@ -4024,40 +3976,22 @@ def _build_dashboard_js() -> str:
       });
     }
 
-    function setTreeZoom(nextZoom) {
-      UIState.tree.zoom = Math.max(0.55, Math.min(3.5, nextZoom));
-      applyTreeTransform();
-    }
-
-    let panning = false;
-    let sx = 0;
-    let sy = 0;
-    svg.addEventListener("mousedown", function(e) {
-      if (e.target.closest && e.target.closest(".tree-leaf-node")) return;
-      panning = true;
-      sx = e.clientX;
-      sy = e.clientY;
-    });
-    window.addEventListener("mousemove", function(e) {
-      if (!panning) return;
-      UIState.tree.panX += (e.clientX - sx);
-      UIState.tree.panY += (e.clientY - sy);
-      sx = e.clientX;
-      sy = e.clientY;
-      applyTreeTransform();
-    });
-    window.addEventListener("mouseup", function() {
-      panning = false;
-    });
-    svg.addEventListener("wheel", function(e) {
-      e.preventDefault();
-      setTreeZoom(UIState.tree.zoom * (e.deltaY < 0 ? 1.12 : 0.88));
-    }, { passive: false });
-    svg.addEventListener("dblclick", function() {
-      UIState.tree.zoom = 1.0;
-      UIState.tree.panX = 0;
-      UIState.tree.panY = 0;
-      applyTreeTransform();
+    bindPanZoomViewport({
+      svg: svg,
+      state: UIState.tree,
+      minZoom: 0.55,
+      maxZoom: 3.5,
+      wheelIn: 1.12,
+      wheelOut: 0.88,
+      btnFactor: 1.2,
+      zoomInEl: document.getElementById("tree-zoom-in-btn"),
+      zoomOutEl: document.getElementById("tree-zoom-out-btn"),
+      resetEl: document.getElementById("tree-zoom-fit-btn"),
+      shouldIgnoreDrag: function(e) {
+        return Boolean(e.target && e.target.closest && e.target.closest(".tree-leaf-node"));
+      },
+      resetOnDblClick: true,
+      onChange: applyTreeTransform
     });
 
     if (styleSelect) {
@@ -4065,26 +3999,16 @@ def _build_dashboard_js() -> str:
         applyTreeStyle(e.target.value);
       });
     }
-    if (zoomInBtn) zoomInBtn.addEventListener("click", function() { setTreeZoom(UIState.tree.zoom * 1.2); });
-    if (zoomOutBtn) zoomOutBtn.addEventListener("click", function() { setTreeZoom(UIState.tree.zoom / 1.2); });
-    if (zoomFitBtn) {
-      zoomFitBtn.addEventListener("click", function() {
-        UIState.tree.zoom = 1.0;
-        UIState.tree.panX = 0;
-        UIState.tree.panY = 0;
-        applyTreeTransform();
-      });
-    }
 
     applyTreeTransform();
   }
 
-  function rerenderThemeAwareVisuals() {
+  function rerenderThemeAwareVisuals(recompute2D) {
     renderConservationCoordinatePlot();
     renderAlignmentTracks();
     renderPimMatrix(UIState.pimMetric);
     request3DRedraw();
-    request2DMapRedraw();
+    request2DMapRedraw(Boolean(recompute2D));
   }
 
   // Incremental State Update & Live SSE Streaming Support (DESIGN.md Section 2)
@@ -4092,27 +4016,24 @@ def _build_dashboard_js() -> str:
     if (!nextPayload || typeof nextPayload !== "object") return;
     const prevScrollY = window.scrollY;
     MSA = normalizePayload(Object.assign({}, MSA, nextPayload));
+    pairwiseDetailMap = buildPairwiseDetailMap(MSA);
     renderInputProfiles();
-    renderConservationCoordinatePlot();
-    renderAlignmentTracks();
-    renderPimMatrix(UIState.pimMetric);
+    rerenderThemeAwareVisuals(true);
     renderFeatureMapper();
     updateSelectedNodePanel(UIState.highlightSeqId);
-    request3DRedraw();
-    request2DMapRedraw(true);
     window.scrollTo(0, prevScrollY);
   }
 
   function initLiveSseConnection() {
     const badgeEl = document.getElementById("runtime-stream-status");
     let sseUrl = null;
-    if (typeof window.MSA_SSE_URL === "string" && /^\/(?!\/)/.test(window.MSA_SSE_URL)) {
+    if (isSafeRelativeSseUrl(window.MSA_SSE_URL)) {
       sseUrl = window.MSA_SSE_URL;
     }
     try {
       const params = new URLSearchParams(window.location.search);
       const reqSse = params.get("sse");
-      if (reqSse && /^\/(?!\/)/.test(reqSse)) {
+      if (isSafeRelativeSseUrl(reqSse)) {
         sseUrl = reqSse;
       } else if (params.get("live") === "1" && /^https?:/.test(window.location.protocol)) {
         sseUrl = "/events";
@@ -4126,24 +4047,19 @@ def _build_dashboard_js() -> str:
 
     try {
       const source = new EventSource(sseUrl);
+      const handleSseMessage = function(ev) {
+        try {
+          applyStateUpdate(JSON.parse(ev.data));
+        } catch (err) {}
+      };
       source.onopen = function() {
         if (badgeEl) {
           badgeEl.textContent = "SSE LIVE";
           badgeEl.className = "state-token state-validated";
         }
       };
-      source.onmessage = function(ev) {
-        try {
-          const payload = JSON.parse(ev.data);
-          applyStateUpdate(payload);
-        } catch (err) {}
-      };
-      source.addEventListener("msa_update", function(ev) {
-        try {
-          const payload = JSON.parse(ev.data);
-          applyStateUpdate(payload);
-        } catch (err) {}
-      });
+      source.onmessage = handleSseMessage;
+      source.addEventListener("msa_update", handleSseMessage);
       source.onerror = function() {
         source.close();
         if (badgeEl) {
@@ -4244,7 +4160,6 @@ def _build_dashboard_js() -> str:
   if (motifInput) {
     motifInput.addEventListener("input", function(e) {
       const pat = e.target.value.trim();
-      UIState.motifPattern = pat;
       UIState.motifMatchedCols.clear();
       if (!pat) {
         if (motifBanner) motifBanner.classList.add("hidden");
@@ -4288,12 +4203,9 @@ def _build_dashboard_js() -> str:
       if (jumpInput) jumpInput.value = "";
       if (motifBanner) motifBanner.classList.add("hidden");
       renderInputProfiles();
-      renderConservationCoordinatePlot();
-      renderAlignmentTracks();
+      rerenderThemeAwareVisuals();
       updateSelectedNodePanel(null);
       updateTreeSelectionVisuals();
-      request3DRedraw();
-      request2DMapRedraw();
     });
   }
 
@@ -4339,28 +4251,26 @@ def _build_dashboard_js() -> str:
           }
         }
       }
-      if (mappedCol >= 0) {
-        const colMeta = MSA.columns[mappedCol];
-        const residues = {};
-        MSA.sequences.forEach(function(s) { residues[s.id] = s.aligned_sequence[mappedCol]; });
-        MSA.features.mapped_features.push({
-          name: featName,
-          type: "user_projected",
-          unaligned_position: targetPos,
-          alignment_column_index: mappedCol,
-          alignment_column_position: mappedCol + 1,
-          reference_aa: seqObj.aligned_sequence[mappedCol],
-          column_conservation: colMeta.conservation_score,
-          column_entropy: colMeta.shannon_entropy,
-          is_invariant: colMeta.is_invariant,
-          conservation_state: colMeta.is_invariant ? "invariant" : (colMeta.conservation_score >= 0.65 ? "conserved" : "divergent"),
-          status: "mapped",
-          residues_across_msa: residues
-        });
-        renderFeatureMapper();
-        renderConservationCoordinatePlot();
-        inspectColumn(mappedCol, true);
-      }
+      if (mappedCol < 0) return;
+      const colMeta = MSA.columns[mappedCol];
+      const residues = {};
+      MSA.sequences.forEach(function(s) { residues[s.id] = s.aligned_sequence[mappedCol]; });
+      MSA.features.mapped_features.push({
+        name: featName,
+        type: "user_projected",
+        unaligned_position: targetPos,
+        alignment_column_index: mappedCol,
+        alignment_column_position: mappedCol + 1,
+        reference_aa: seqObj.aligned_sequence[mappedCol],
+        column_conservation: colMeta.conservation_score,
+        column_entropy: colMeta.shannon_entropy,
+        is_invariant: colMeta.is_invariant,
+        conservation_state: colMeta.is_invariant ? "invariant" : (colMeta.conservation_score >= 0.65 ? "conserved" : "divergent"),
+        status: "mapped",
+        residues_across_msa: residues
+      });
+      renderFeatureMapper();
+      inspectColumn(mappedCol, true);
     });
   }
 
@@ -4422,10 +4332,7 @@ def _build_dashboard_js() -> str:
     dlCsvBtn.addEventListener("click", function() {
       const metric = pimSelect ? pimSelect.value : "global";
       const ids = MSA.identity_matrices.sequence_ids;
-      let mat = MSA.identity_matrices.global;
-      if (metric === "coverage") mat = MSA.identity_matrices.coverage;
-      else if (metric === "overlap") mat = MSA.identity_matrices.overlap;
-      else if (metric === "external" && MSA.identity_matrices.external_pim) mat = MSA.identity_matrices.external_pim;
+      const mat = getActivePimMatrix(metric);
       const rows = [["Sequence_ID"].concat(ids).map(csvCell).join(",")];
       for (let i = 0; i < ids.length; i++) {
         const rowVals = (mat[i] || []).map(function(v) {
@@ -4509,63 +4416,49 @@ def compile_dashboard(
     tree_path: Optional[Path] = None,
     title: str = "Multiple Sequence Alignment Analysis",
     execution_mode: str = "live",
+    metrics_data: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Assemble standalone DESIGN.md-compliant dashboard.html from MSA artifacts."""
-    if not alignment_path.is_file():
-        raise FileNotFoundError(f"Aligned FASTA file not found: {alignment_path}")
-    if not metrics_path.is_file():
-        raise FileNotFoundError(f"Metrics JSON file not found: {metrics_path}")
+    if metrics_data is None:
+        if not alignment_path.is_file():
+            raise FileNotFoundError(f"Aligned FASTA file not found: {alignment_path}")
+        try:
+            with metrics_path.open("r", encoding="utf-8-sig") as fh:
+                loaded_metrics = json.load(fh)
+        except (FileNotFoundError, IsADirectoryError) as exc:
+            raise FileNotFoundError(f"Metrics JSON file not found: {metrics_path}") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise MSAValidationError(
+                f"Invalid metrics JSON file '{metrics_path.name}': {exc}"
+            ) from exc
+        if not isinstance(loaded_metrics, dict):
+            raise MSAValidationError("Metrics JSON root must be an object.")
+        for req_key in ("summary", "sequences", "columns", "identity_matrices"):
+            if req_key not in loaded_metrics:
+                raise MSAValidationError(f"Metrics JSON missing required key '{req_key}'.")
+        _validate_alignment_metrics_parity(alignment_path, loaded_metrics)
+        metrics_data = loaded_metrics
 
-    try:
-        metrics_data: Dict[str, Any] = json.loads(
-            metrics_path.read_text(encoding="utf-8-sig")
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise MSAValidationError(
-            f"Invalid metrics JSON file '{metrics_path.name}': {exc}"
-        ) from exc
-    if not isinstance(metrics_data, dict):
-        raise MSAValidationError("Metrics JSON root must be an object.")
-    for req_key in ("summary", "sequences", "columns", "identity_matrices"):
-        if req_key not in metrics_data:
-            raise MSAValidationError(f"Metrics JSON missing required key '{req_key}'.")
-
-    _validate_alignment_metrics_parity(alignment_path, metrics_data)
-
-    target_seq_ids = [str(s) for s in metrics_data["identity_matrices"]["sequence_ids"]]
+    identity_matrices = dict(metrics_data["identity_matrices"])
+    target_seq_ids = [str(s) for s in identity_matrices["sequence_ids"]]
     if pim_path is not None:
         external_pim = parse_pim_file(pim_path)
-        assert external_pim is not None
-        metrics_data["identity_matrices"]["external_pim"] = validate_and_align_pim(
+        if external_pim is None:
+            raise ValueError(f"Failed to load PIM file: {pim_path}")
+        identity_matrices["external_pim"] = validate_and_align_pim(
             external_pim, target_seq_ids
         )
     else:
-        metrics_data["identity_matrices"]["external_pim"] = metrics_data[
-            "identity_matrices"
-        ]["coverage"]
+        identity_matrices["external_pim"] = identity_matrices["coverage"]
 
     if tree_path is not None:
-        if not tree_path.is_file():
-            raise FileNotFoundError(f"Newick tree file not found: {tree_path}")
-        try:
-            newick_str = tree_path.read_text(encoding="utf-8-sig").strip()
-        except UnicodeDecodeError as exc:
-            raise ValueError(
-                f"Newick tree file '{tree_path.name}' is not valid UTF-8: {exc}"
-            ) from exc
-        if not newick_str:
-            raise ValueError(f"Newick tree file '{tree_path.name}' is empty.")
-        parsed_tree = parse_newick(newick_str)
-        tree_layout = compute_tree_layout(parsed_tree)
-        if not tree_layout["leaves"]:
-            raise ValueError(f"Newick tree file '{tree_path.name}' contains no leaves.")
+        newick_str, tree_layout = load_newick_file(tree_path, require_leaves=True)
     else:
         newick_str = build_newick_from_pim(
             target_seq_ids,
-            metrics_data["identity_matrices"]["global"],
+            identity_matrices["global"],
         ).strip()
-        parsed_tree = parse_newick(newick_str)
-        tree_layout = compute_tree_layout(parsed_tree)
+        tree_layout = compute_tree_layout(parse_newick(newick_str))
 
     features_obj = metrics_data.get(
         "features",
@@ -4574,18 +4467,18 @@ def compile_dashboard(
     system_theme = detect_host_system_theme()
     node_states = classify_sequence_nodes(
         sequences=metrics_data["sequences"],
-        identity_matrices=metrics_data["identity_matrices"],
+        identity_matrices=identity_matrices,
         features=features_obj,
     )
     node_color_map = {st["id"]: st["color"] for st in node_states}
 
-    tree_svg = render_tree_svg(newick_str, node_colors=node_color_map)
+    tree_svg = render_tree_svg(newick_str, node_colors=node_color_map, layout=tree_layout)
     input_profiles = compute_input_sequence_profiles(
         metrics_data["sequences"], node_states=node_states
     )
     nodes_3d = compute_deterministic_3d_nodes(
         sequences=metrics_data["sequences"],
-        identity_matrices=metrics_data["identity_matrices"],
+        identity_matrices=identity_matrices,
         node_states=node_states,
         input_profiles=input_profiles,
     )
@@ -4598,6 +4491,7 @@ def compile_dashboard(
         execution_mode=execution_mode,
     )
 
+    # Positional layout [0..9] matches normalizePayload() in _build_dashboard_js().
     compact_columns = [
         [
             c["index"],
@@ -4626,7 +4520,7 @@ def compile_dashboard(
         "input_profiles": input_profiles,
         "sequences": metrics_data["sequences"],
         "columns": compact_columns,
-        "identity_matrices": metrics_data["identity_matrices"],
+        "identity_matrices": identity_matrices,
         "features": features_obj,
         "phylotree": {
             "newick": newick_str,
@@ -4641,9 +4535,7 @@ def compile_dashboard(
     summary = metrics_data["summary"]
     alignment_component_html = generate_alignment_component_html()
     matrix_tree_component_html = generate_matrix_and_tree_component_html(tree_svg)
-    initial_3d_svg = render_initial_3d_network_svg(
-        nodes_3d, metrics_data["identity_matrices"]
-    )
+    initial_3d_svg = render_initial_3d_network_svg(nodes_3d, identity_matrices)
 
     seq_options_html = "\n".join(
         f'<option value="{html.escape(s["id"])}">{html.escape(s["id"])} ({s["unaligned_length"]} aa)</option>'
@@ -4674,15 +4566,9 @@ def compile_dashboard(
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
     )
-    header_provenance = (
-        "Offline Deterministic Mock (EMBL-EBI Clustal Omega schema)"
-        if execution_mode == "mock"
-        else (
-            "Pre-computed Alignment (EMBL-EBI Clustal Omega format)"
-            if execution_mode == "external"
-            else "EMBL-EBI Clustal Omega"
-        )
-    )
+    header_provenance = _EXECUTION_MODE_META.get(
+        execution_mode, _DEFAULT_EXECUTION_MODE_META
+    )[2]
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en" data-theme="{system_theme}">
@@ -4807,7 +4693,7 @@ def compile_dashboard(
         <div class="pane-header">
           <div class="pane-heading-group">
             <h2 class="pane-title">Structural Data Diagram</h2>
-            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with Blinn-Phong WebGL shading, focal zoom, and adaptive LOD labels</p>
+            <p class="pane-subtitle">3D Sequence Homology Network &amp; Conservation Landscape with shaded SVG 3D projection, focal zoom, and adaptive LOD labels</p>
           </div>
           <div class="toolbar-controls">
             <label class="control-label" for="view-3d-mode-select">Projection
@@ -4833,7 +4719,6 @@ def compile_dashboard(
         </div>
         <div class="structural-split-grid">
           <div id="homology-3d-stage" class="viewport-stage">
-            <canvas id="homology-3d-canvas" class="viewport-webgl-canvas" aria-hidden="true"></canvas>
             <svg id="homology-3d-viewport" viewBox="0 0 640 440" preserveAspectRatio="xMidYMid meet">
 {initial_3d_svg}
             </svg>
@@ -4842,7 +4727,7 @@ def compile_dashboard(
               <span>Drag: Orbit | Shift/Right-Drag: Pan | Scroll: Focal Zoom</span>
               <span class="hud-pill-group">
                 <span id="zoom-3d-hud" class="hud-pill">100% · Standard</span>
-                <button id="renderer-3d-mode-label" type="button" class="hud-pill hud-pill-btn" title="Toggle WebGL 3D / Shaded SVG 3D Projection">WebGL 3D</button>
+                <span class="hud-pill">Shaded SVG 3D</span>
               </span>
             </div>
           </div>
@@ -4914,7 +4799,7 @@ def compile_dashboard(
       <div class="pane-header">
         <div class="pane-heading-group">
           <h2 class="pane-title">Positional Conservation &amp; Entropy Profile</h2>
-          <p class="pane-subtitle">Monotone spline C<sub>j</sub> &amp; Shannon entropy H<sub>j</sub> with focal horizontal zoom, gap strip, and active-site callouts</p>
+          <p class="pane-subtitle">Positional conservation C<sub>j</sub> &amp; Shannon entropy H<sub>j</sub> with focal horizontal zoom and active-site callouts</p>
         </div>
         <div class="toolbar-controls">
           <div class="series-legend">
@@ -5013,11 +4898,7 @@ def compile_dashboard(
 
     output_html_path.parent.mkdir(parents=True, exist_ok=True)
     output_html_path.write_text(html_doc, encoding="utf-8")
-    try:
-        rel_out = os.path.relpath(output_html_path, Path.cwd())
-    except ValueError:
-        rel_out = output_html_path.name
-    logger.info("Compiled standalone MSA dashboard to %s", rel_out)
+    logger.info("Compiled standalone MSA dashboard to %s", format_rel_path(output_html_path))
     return output_html_path
 
 
@@ -5086,7 +4967,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             execution_mode=args.execution_mode,
         )
         return 0
-    except (FileNotFoundError, MSAValidationError, ValueError, OSError) as exc:
+    except (MSAValidationError, ValueError, OSError) as exc:
         logger.error("%s", exc)
         return 1
     except Exception as exc:  # pragma: no cover
