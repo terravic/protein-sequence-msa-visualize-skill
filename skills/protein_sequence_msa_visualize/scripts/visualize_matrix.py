@@ -136,6 +136,8 @@ def parse_pim_file(pim_path: Optional[Path]) -> Optional[Dict[str, Any]]:
     """Parse and validate a Percent Identity Matrix from JSON or Clustal Omega text format."""
     if pim_path is None:
         return None
+    if pim_path.is_dir():
+        raise FileNotFoundError(f"PIM path is a directory, not a file: {pim_path}")
     try:
         raw = pim_path.read_text(encoding="utf-8-sig").strip()
     except (FileNotFoundError, IsADirectoryError) as exc:
@@ -225,7 +227,7 @@ def parse_newick(newick_str: str) -> Dict[str, Any]:
     if s.endswith(";"):
         s = s[:-1].rstrip()
     if not s:
-        return {"name": "root", "length": 0.0, "children": []}
+        return {"name": "root", "length": 0.0, "children": [], "_empty": True}
 
     pos = 0
     n = len(s)
@@ -343,6 +345,8 @@ def parse_newick(newick_str: str) -> Dict[str, Any]:
         raise ValueError("Unmatched '(' in Newick string.")
 
     if not root["name"]:
+        if not root["children"]:
+            root["_empty"] = True
         root["name"] = "root"
     return root
 
@@ -353,6 +357,8 @@ def load_newick_file(
     require_leaves: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
     """Read, parse, and compute iterative layout for a Newick guide tree file."""
+    if tree_path.is_dir():
+        raise FileNotFoundError(f"Newick tree path is a directory, not a file: {tree_path}")
     try:
         newick_str = tree_path.read_text(encoding="utf-8-sig").strip()
     except (FileNotFoundError, IsADirectoryError) as exc:
@@ -385,6 +391,7 @@ def compute_tree_layout(root: Dict[str, Any]) -> Dict[str, Any]:
             node["y_pos"] = round(y_pos, 4)
             node["is_leaf"] = False
             continue
+        is_empty_root = bool(node.pop("_empty", False))
         if is_root:
             effective_len = 0.0
         else:
@@ -396,10 +403,14 @@ def compute_tree_layout(root: Dict[str, Any]) -> Dict[str, Any]:
             max_dist = cum_x
 
         if not children:
-            node["y_pos"] = float(leaf_counter)
-            leaf_counter += 1
-            node["is_leaf"] = True
-            leaves.append(str(node.get("name", f"Leaf_{leaf_counter}")))
+            if is_root and is_empty_root:
+                node["y_pos"] = 0.0
+                node["is_leaf"] = False
+            else:
+                node["y_pos"] = float(leaf_counter)
+                leaf_counter += 1
+                node["is_leaf"] = True
+                leaves.append(str(node.get("name", f"Leaf_{leaf_counter}")))
         else:
             stack.append((node, parent_dist, is_root, True))
             for child in reversed(children):
@@ -487,7 +498,7 @@ def render_tree_svg(
     elements: List[str] = [
         f'<svg id="phylotree-svg" xmlns="http://www.w3.org/2000/svg" '
         f'viewBox="0 0 {width} {height}" width="100%" height="{height}" '
-        f'class="phylotree-svg">',
+        f'class="phylotree-svg" role="img" aria-label="Phylogenetic Guide Tree">',
         *defs_parts,
         '<g id="phylotree-world">',
     ]
@@ -678,7 +689,7 @@ def generate_matrix_and_tree_component_html(tree_svg: str) -> str:
     </div>
 
     <div id="pim-heatmap-container" class="viewport-stage viewport-stage-matrix">
-      <svg id="pim-heatmap-svg" viewBox="0 0 640 360" preserveAspectRatio="xMidYMid meet"></svg>
+      <svg id="pim-heatmap-svg" viewBox="0 0 640 360" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Pairwise Sequence Identity Heatmap"></svg>
       <div class="viewport-hud">
         <span>Scroll: Focal Zoom | Drag: Pan | Click Tile: Highlight</span>
         <span id="pim-zoom-hud" class="hud-pill">100% · Standard</span>
@@ -767,7 +778,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
-        newick_str, layout = load_newick_file(args.tree)
+        newick_str, layout = load_newick_file(args.tree, require_leaves=True)
 
         node_colors: Optional[Dict[str, str]] = None
         if args.pim is not None:

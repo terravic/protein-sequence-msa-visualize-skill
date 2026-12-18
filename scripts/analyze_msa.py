@@ -296,16 +296,31 @@ def load_features_spec(features_arg: Optional[str]) -> Optional[Dict[str, Any]]:
 
     raw_json = stripped
     if not stripped.startswith(("{", "[")):
+        is_dir = False
+        is_file = False
+        candidate_path: Optional[Path] = None
         try:
             candidate_path = Path(stripped)
-            if candidate_path.is_file():
-                raw_json = candidate_path.read_text(encoding="utf-8-sig")
-        except UnicodeDecodeError as exc:
-            raise MSAValidationError(
-                f"Features file '{stripped}' is not valid UTF-8: {exc}"
-            ) from exc
+            is_dir = candidate_path.is_dir()
+            if not is_dir:
+                is_file = candidate_path.is_file()
         except OSError:
-            pass
+            candidate_path = None
+        if is_dir:
+            raise MSAValidationError(
+                f"Features path '{stripped}' is a directory, not a JSON file."
+            )
+        if is_file and candidate_path is not None:
+            try:
+                raw_json = candidate_path.read_text(encoding="utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise MSAValidationError(
+                    f"Features file '{stripped}' is not valid UTF-8: {exc}"
+                ) from exc
+            except OSError as exc:
+                raise MSAValidationError(
+                    f"Could not read features file '{stripped}': {exc}"
+                ) from exc
 
     try:
         parsed = json.loads(raw_json)
@@ -346,21 +361,39 @@ def project_functional_features(
                 f"Feature entry at index {idx} in --features must be a JSON object."
             )
 
+    def _unmapped_record(
+        feat: Dict[str, Any],
+        default_name: str,
+        err_msg: str,
+    ) -> Dict[str, Any]:
+        raw_name = feat.get("name")
+        raw_type = feat.get("type")
+        raw_desc = feat.get("description")
+        return {
+            "name": default_name if raw_name is None else str(raw_name),
+            "type": "functional_site" if raw_type is None else str(raw_type),
+            "description": "" if raw_desc is None else str(raw_desc),
+            "unaligned_position": feat.get("position"),
+            "alignment_column_index": None,
+            "alignment_column_position": None,
+            "reference_aa": None,
+            "column_conservation": None,
+            "column_entropy": None,
+            "is_invariant": False,
+            "conservation_state": "unmapped",
+            "status": "unmapped",
+            "error": err_msg,
+            "residues_across_msa": {},
+        }
+
     resolved = _resolve_reference_sequence(ref_query, aligned_records)
     if resolved is None:
+        err_msg = f"Reference sequence '{ref_query}' not found in alignment."
         return {
             "reference_id": ref_query,
             "resolved_reference_id": None,
             "mapped_features": [
-                {
-                    "name": str(feat.get("name", "Unnamed Feature")),
-                    "type": str(feat.get("type", "functional_site")),
-                    "unaligned_position": feat.get("position"),
-                    "alignment_column_index": None,
-                    "alignment_column_position": None,
-                    "status": "unmapped",
-                    "error": f"Reference sequence '{ref_query}' not found in alignment.",
-                }
+                _unmapped_record(feat, "Unnamed Feature", err_msg)
                 for feat in raw_features
             ],
         }
@@ -376,39 +409,25 @@ def project_functional_features(
 
     mapped_list: List[Dict[str, Any]] = []
     for feat in raw_features:
-        name = str(feat.get("name", "Functional Site"))
-        feat_type = str(feat.get("type", "functional_site"))
-        desc = str(feat.get("description", ""))
+        raw_name = feat.get("name")
+        raw_type = feat.get("type")
+        raw_desc = feat.get("description")
+        name = "Functional Site" if raw_name is None else str(raw_name)
+        feat_type = "functional_site" if raw_type is None else str(raw_type)
+        desc = "" if raw_desc is None else str(raw_desc)
         pos = feat.get("position")
 
         if isinstance(pos, bool) or not isinstance(pos, int):
-            err_msg: Optional[str] = f"Invalid position {pos!r}: must be a positive integer."
+            err_msg_opt: Optional[str] = f"Invalid position {pos!r}: must be a positive integer."
         elif pos not in unaligned_to_col:
-            err_msg = (
+            err_msg_opt = (
                 f"Position {pos} is out of bounds for reference '{ref_id}' "
                 f"(unaligned length {unaligned_counter})."
             )
         else:
-            err_msg = None
-        if err_msg is not None:
-            mapped_list.append(
-                {
-                    "name": name,
-                    "type": feat_type,
-                    "description": desc,
-                    "unaligned_position": pos,
-                    "alignment_column_index": None,
-                    "alignment_column_position": None,
-                    "reference_aa": None,
-                    "column_conservation": None,
-                    "column_entropy": None,
-                    "is_invariant": False,
-                    "conservation_state": "unmapped",
-                    "status": "unmapped",
-                    "error": err_msg,
-                    "residues_across_msa": {},
-                }
-            )
+            err_msg_opt = None
+        if err_msg_opt is not None:
+            mapped_list.append(_unmapped_record(feat, "Functional Site", err_msg_opt))
             continue
 
         col_idx = unaligned_to_col[pos]
@@ -456,6 +475,8 @@ def analyze_alignment(
     output_json_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run full quantitative MSA analysis and return structured dictionary."""
+    if alignment_path.is_dir():
+        raise FileNotFoundError(f"Aligned FASTA path is a directory, not a file: {alignment_path}")
     try:
         raw_text = alignment_path.read_text(encoding="utf-8-sig")
     except (FileNotFoundError, IsADirectoryError) as exc:
@@ -572,7 +593,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             output_json_path=args.output_json,
         )
         return 0
-    except (FileNotFoundError, MSAValidationError) as exc:
+    except (FileNotFoundError, MSAValidationError, OSError) as exc:
         logger.error("%s", exc)
         return 1
     except Exception as exc:  # pragma: no cover

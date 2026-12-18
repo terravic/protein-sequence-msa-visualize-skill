@@ -280,7 +280,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             dry_run=args.dry_run,
         )
         return 0
-    except (FileNotFoundError, MSAValidationError, MSAApiError) as exc:
+    except (FileNotFoundError, MSAValidationError, MSAApiError, ValueError, OSError) as exc:
         logger.error("%s", exc)
         return 1
     except Exception as exc:  # pragma: no cover

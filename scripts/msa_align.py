@@ -299,15 +299,26 @@ def format_rel_path(path: Path) -> str:
         return path.name
 
 
+def _load_env_with_dotenv(env_path: Path) -> None:
+    """Safely load a .env file via python-dotenv with UTF-8 BOM support."""
+    if _dotenv_load is None or not env_path.is_file():
+        return
+    kwargs: Dict[str, Any] = {"override": False}
+    if _method_accepts_kwarg(_dotenv_load, "encoding"):
+        kwargs["encoding"] = "utf-8-sig"
+    try:
+        _dotenv_load(env_path, **kwargs)
+    except (OSError, UnicodeDecodeError):
+        pass
+
+
 def load_user_email() -> Optional[str]:
     """Load USER_EMAIL from environment variables or workspace .env."""
     cwd_env = Path.cwd() / ".env"
     local_env = resolve_workspace_root() / ".env"
     if _dotenv_load is not None:
-        if cwd_env.is_file():
-            _dotenv_load(cwd_env, override=False)
-        if local_env.is_file():
-            _dotenv_load(local_env, override=False)
+        _load_env_with_dotenv(cwd_env)
+        _load_env_with_dotenv(local_env)
     else:
         _parse_env_file(cwd_env)
         _parse_env_file(local_env)
@@ -418,6 +429,14 @@ def validate_protein_records(
 def validate_input_fasta(input_path: Path) -> Tuple[str, List[Tuple[str, str, str]]]:
     """Validate FASTA file existence, byte size <= 4 MB, and sequence count 2..4000."""
     try:
+        # stat() first avoids blocking on POSIX FIFOs and avoids Windows PermissionError on directories.
+        pre_st = os.stat(input_path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Input FASTA file not found: {input_path}") from exc
+    if not stat.S_ISREG(pre_st.st_mode):
+        raise MSAValidationError(f"Input path is not a regular file: {input_path}")
+
+    try:
         with input_path.open("rb") as fh:
             st = os.fstat(fh.fileno())
             if not stat.S_ISREG(st.st_mode):
@@ -427,6 +446,10 @@ def validate_input_fasta(input_path: Path) -> Tuple[str, List[Tuple[str, str, st
         raise FileNotFoundError(f"Input FASTA file not found: {input_path}") from exc
     except IsADirectoryError as exc:
         raise MSAValidationError(f"Input path is not a regular file: {input_path}") from exc
+    except PermissionError as exc:
+        if input_path.is_dir():
+            raise MSAValidationError(f"Input path is not a regular file: {input_path}") from exc
+        raise
 
     if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
         reported_size = max(st.st_size, len(raw_bytes))
@@ -444,12 +467,12 @@ def validate_input_fasta(input_path: Path) -> Tuple[str, List[Tuple[str, str, st
             f"Input FASTA file '{input_path.name}' is not valid UTF-8: {exc}"
         ) from exc
     records = parse_fasta_records(raw_text)
-    validate_protein_records(
+    normalized = validate_protein_records(
         records,
         source_label="Input FASTA",
         max_sequences=MAX_SEQUENCES,
     )
-    return raw_text, records
+    return raw_text, normalized
 
 
 def format_fasta(records: List[Tuple[str, str, str]], line_width: int = 60) -> str:
@@ -761,7 +784,19 @@ def submit_and_poll_ebi(
 
     def _raise_for_status(resp: Any) -> None:
         if hasattr(resp, "raise_for_status"):
-            resp.raise_for_status()
+            try:
+                resp.raise_for_status()
+            except MSAApiError:
+                raise
+            except Exception as exc:
+                raise MSAApiError(f"EBI Clustal Omega HTTP error: {exc}") from exc
+            return
+        status_code = getattr(resp, "status_code", 200)
+        if isinstance(status_code, int) and status_code >= 400:
+            snippet = str(getattr(resp, "text", ""))[:300]
+            raise MSAApiError(
+                f"HTTP {status_code} error from EBI endpoint: {snippet}"
+            )
 
     def _fetch_optional_result(endpoint_suffix: str, label: str) -> str:
         try:
@@ -803,31 +838,27 @@ def submit_and_poll_ebi(
             raise MSAApiError(
                 f"EBI Clustal Omega returned unexpected status for job {job_id}: {status[:120]!r}"
             )
-        if (time.monotonic() - start_ts) >= timeout_seconds:
+        elapsed = time.monotonic() - start_ts
+        if elapsed >= timeout_seconds:
             raise MSAApiError(
                 f"EBI Clustal Omega job {job_id} timed out after {timeout_seconds} seconds."
             )
-        time.sleep(poll_interval)
+        time.sleep(min(poll_interval, timeout_seconds - elapsed))
 
     fa_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/fa")
     _raise_for_status(fa_resp)
     aligned_fasta = fa_resp.text
 
     try:
-        aligned_records = parse_fasta_records(aligned_fasta)
+        aligned_records = validate_protein_records(
+            parse_fasta_records(aligned_fasta),
+            source_label=f"EBI Clustal Omega alignment (job {job_id})",
+            require_uniform_length=True,
+        )
     except MSAValidationError as exc:
         raise MSAApiError(
             f"EBI Clustal Omega returned malformed aligned FASTA for job {job_id}: {exc}"
         ) from exc
-    if len(aligned_records) < MIN_SEQUENCES:
-        raise MSAApiError(
-            f"EBI Clustal Omega returned {len(aligned_records)} sequence(s) for job {job_id}; expected >= {MIN_SEQUENCES}."
-        )
-    expected_len = len(aligned_records[0][2])
-    if expected_len == 0 or any(len(seq) != expected_len for _, _, seq in aligned_records):
-        raise MSAApiError(
-            f"EBI Clustal Omega returned non-uniform or empty alignment for job {job_id}."
-        )
 
     pim_text = _fetch_optional_result("pim", "PIM")
     tree_text = _fetch_optional_result("phylotree", "phylotree")
@@ -969,7 +1000,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             mock=args.mock,
         )
         return 0
-    except (FileNotFoundError, MSAValidationError, MSAApiError) as exc:
+    except (FileNotFoundError, MSAValidationError, MSAApiError, OSError) as exc:
         logger.error("%s", exc)
         return 1
     except Exception as exc:  # pragma: no cover

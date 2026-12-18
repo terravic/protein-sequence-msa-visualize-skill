@@ -170,7 +170,7 @@ def detect_host_system_theme() -> str:
             try:
                 with winreg.OpenKey(
                     winreg.HKEY_CURRENT_USER,
-                    r"Software\Windows\CurrentVersion\Themes\Personalize",
+                    r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
                 ) as key:
                     val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
                     return "dark" if int(val) == 0 else "light"
@@ -1306,6 +1306,16 @@ pre {
   border-color: var(--viz-teal);
 }
 
+.theme-seg-btn:focus-visible,
+.action-btn:focus-visible,
+.zoom-icon-btn:focus-visible,
+.mode-seg-btn:focus-visible,
+.input-profile-row:focus-visible,
+.feature-cell:focus-visible {
+  outline: 2px solid var(--viz-teal);
+  outline-offset: 2px;
+}
+
 .control-input-sm {
   width: 82px;
   font-family: var(--font-mono);
@@ -2308,6 +2318,19 @@ def _build_dashboard_js() -> str:
     }
   }
 
+  function clientToSvgPoint(svgEl, clientX, clientY, vbW, vbH) {
+    const rect = svgEl.getBoundingClientRect();
+    const scale = Math.min(rect.width / Math.max(1, vbW), rect.height / Math.max(1, vbH));
+    const safeScale = scale > 1e-6 ? scale : 1;
+    const offsetX = rect.left + (rect.width - vbW * safeScale) * 0.5;
+    const offsetY = rect.top + (rect.height - vbH * safeScale) * 0.5;
+    return {
+      x: (clientX - offsetX) / safeScale,
+      y: (clientY - offsetY) / safeScale,
+      scale: safeScale
+    };
+  }
+
   function bindPanZoomViewport(opts) {
     function setZoom(nextZoom) {
       opts.state.zoom = Math.max(opts.minZoom, Math.min(opts.maxZoom, nextZoom));
@@ -2321,18 +2344,23 @@ def _build_dashboard_js() -> str:
       opts.onChange();
     }
     let panning = false;
+    let panMoved = false;
     let panX0 = 0;
     let panY0 = 0;
     opts.svg.addEventListener("mousedown", function(e) {
       if (opts.shouldIgnoreDrag && opts.shouldIgnoreDrag(e)) return;
       panning = true;
+      panMoved = false;
       panX0 = e.clientX;
       panY0 = e.clientY;
     });
     window.addEventListener("mousemove", function(e) {
       if (!panning) return;
-      opts.state.panX += (e.clientX - panX0);
-      opts.state.panY += (e.clientY - panY0);
+      const dx = e.clientX - panX0;
+      const dy = e.clientY - panY0;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) panMoved = true;
+      opts.state.panX += dx;
+      opts.state.panY += dy;
       panX0 = e.clientX;
       panY0 = e.clientY;
       opts.onChange();
@@ -2350,6 +2378,9 @@ def _build_dashboard_js() -> str:
     if (opts.zoomInEl) opts.zoomInEl.addEventListener("click", function() { setZoom(opts.state.zoom * opts.btnFactor); });
     if (opts.zoomOutEl) opts.zoomOutEl.addEventListener("click", function() { setZoom(opts.state.zoom / opts.btnFactor); });
     if (opts.resetEl) opts.resetEl.addEventListener("click", resetView);
+    return {
+      wasDragged: function() { return panMoved; }
+    };
   }
 
   function csvCell(val) {
@@ -2580,15 +2611,22 @@ def _build_dashboard_js() -> str:
         "<td style=\"color:var(--text-secondary);\">" +
           "H:" + ch + "% P:" + cp + "% B:" + cb + "% A:" + ca + "% S:" + cs + "%" +
         "</td>";
+      tr.tabIndex = 0;
       tr.addEventListener("click", function() {
         toggleSequenceHighlight(prof.id);
+      });
+      tr.addEventListener("keydown", function(ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          toggleSequenceHighlight(prof.id);
+        }
       });
       tbody.appendChild(tr);
     });
   }
 
   // 2. Quantitative 2D Positional Conservation & Entropy Coordinate Plot (with Horizontal Zoom & Pan)
-  let chartWindow = { startIdx: 0, endIdx: 1, padL: 48, padR: 20, W: 1200 };
+  let chartWindow = { startIdx: 0, endIdx: 1, padL: 48, padR: 20, W: 1200, H: 224 };
 
   function updateChartHud() {
     const hud = document.getElementById("chart-zoom-hud");
@@ -2617,7 +2655,7 @@ def _build_dashboard_js() -> str:
     const maxStart = Math.max(0, totalSpan - visibleSpan);
     const startIdx = Math.max(0, Math.min(maxStart, UIState.chart.panRatio * maxStart));
     const endIdx = Math.min(totalSpan, startIdx + visibleSpan);
-    chartWindow = { startIdx: startIdx, endIdx: endIdx, padL: padL, padR: padR, W: W };
+    chartWindow = { startIdx: startIdx, endIdx: endIdx, padL: padL, padR: padR, W: W, H: H };
 
     const viewSpan = Math.max(1e-6, endIdx - startIdx);
     function xAt(idx) {
@@ -2717,8 +2755,7 @@ def _build_dashboard_js() -> str:
     if (!svg) return;
 
     function clientXToColIndex(clientX) {
-      const rect = svg.getBoundingClientRect();
-      const relX = ((clientX - rect.left) / Math.max(1, rect.width)) * chartWindow.W;
+      const relX = clientToSvgPoint(svg, clientX, 0, chartWindow.W, chartWindow.H).x;
       const plotW = chartWindow.W - chartWindow.padL - chartWindow.padR;
       const ratio = Math.max(0, Math.min(1, (relX - chartWindow.padL) / Math.max(1, plotW)));
       const idx = Math.round(chartWindow.startIdx + ratio * (chartWindow.endIdx - chartWindow.startIdx));
@@ -2792,8 +2829,9 @@ def _build_dashboard_js() -> str:
 
     svg.addEventListener("wheel", function(e) {
       e.preventDefault();
-      const rect = svg.getBoundingClientRect();
-      const anchor = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const relX = clientToSvgPoint(svg, e.clientX, e.clientY, chartWindow.W, chartWindow.H).x;
+      const plotW = chartWindow.W - chartWindow.padL - chartWindow.padR;
+      const anchor = Math.max(0, Math.min(1, (relX - chartWindow.padL) / Math.max(1, plotW)));
       const factor = e.deltaY < 0 ? 1.25 : 0.8;
       applyChartZoom(UIState.chart.zoom * factor, anchor);
     }, { passive: false });
@@ -3182,7 +3220,9 @@ def _build_dashboard_js() -> str:
     svg.addEventListener("mouseleave", function() {
       lastTileKey = null;
     });
+    let pimPanCtrl = null;
     svg.addEventListener("click", function(ev) {
+      if (pimPanCtrl && pimPanCtrl.wasDragged()) return;
       const tile = ev.target && ev.target.closest ? ev.target.closest(".pim-tile-group") : null;
       if (!tile || !MSA.identity_matrices) return;
       ev.stopPropagation();
@@ -3191,7 +3231,7 @@ def _build_dashboard_js() -> str:
       if (ids[r]) toggleSequenceHighlight(ids[r]);
     });
 
-    bindPanZoomViewport({
+    pimPanCtrl = bindPanZoomViewport({
       svg: svg,
       state: UIState.pim,
       minZoom: 0.6,
@@ -3240,8 +3280,16 @@ def _build_dashboard_js() -> str:
             "Aligned Col <strong style=\"color:var(--text-primary);\">" + safeNum(feat.alignment_column_position, 0) + "</strong> (" + (consVal * 100).toFixed(1) + "%)" +
           "</div>" +
           "<div class=\"mono-inline\" style=\"font-size:0.73rem;margin-top:6px;color:var(--text-secondary);\">" + escapeHtml(resList) + "</div>";
+        cell.setAttribute("role", "button");
+        cell.tabIndex = 0;
         cell.addEventListener("click", function() {
           inspectColumn(feat.alignment_column_index, true);
+        });
+        cell.addEventListener("keydown", function(ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            inspectColumn(feat.alignment_column_index, true);
+          }
         });
       } else {
         cell.innerHTML =
@@ -3539,17 +3587,18 @@ def _build_dashboard_js() -> str:
     }
 
     function hitTest3DNode(clientX, clientY) {
-      const rect = svgViewport.getBoundingClientRect();
-      const mx = ((clientX - rect.left) / Math.max(1, rect.width)) * W;
-      const my = ((clientY - rect.top) / Math.max(1, rect.height)) * H;
+      const pt = clientToSvgPoint(svgViewport, clientX, clientY, W, H);
+      let best = null;
       for (let i = 0; i < projectedNodesCache.length; i++) {
         const nd = projectedNodesCache[i];
-        const dx = mx - nd.sx;
-        const dy = my - nd.sy;
+        const dx = pt.x - nd.sx;
+        const dy = pt.y - nd.sy;
         const hitR = nd.sr + 8;
-        if (dx * dx + dy * dy <= hitR * hitR) return nd;
+        if (dx * dx + dy * dy <= hitR * hitR && (!best || nd.depth < best.depth)) {
+          best = nd;
+        }
       }
-      return null;
+      return best;
     }
 
     function tickAutoOrbit() {
@@ -3679,6 +3728,7 @@ def _build_dashboard_js() -> str:
       autoRotBtn.addEventListener("click", function() {
         UIState.cam3D.autoRotate = !UIState.cam3D.autoRotate;
         autoRotBtn.textContent = UIState.cam3D.autoRotate ? "Pause Orbit" : "Auto-Orbit";
+        autoRotBtn.setAttribute("aria-pressed", UIState.cam3D.autoRotate ? "true" : "false");
         if (UIState.cam3D.autoRotate && !animFrameId) {
           animFrameId = requestAnimationFrame(tickAutoOrbit);
         }
@@ -3897,9 +3947,9 @@ def _build_dashboard_js() -> str:
       const dx = e.clientX - dragX;
       const dy = e.clientY - dragY;
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) nodeDragMoved = true;
-      const rect = svg.getBoundingClientRect();
-      draggedNode.x += dx * (W / Math.max(1, rect.width) / UIState.map2D.zoom);
-      draggedNode.y += dy * (H / Math.max(1, rect.height) / UIState.map2D.zoom);
+      const pt = clientToSvgPoint(svg, e.clientX, e.clientY, W, H);
+      draggedNode.x += dx / (pt.scale * UIState.map2D.zoom);
+      draggedNode.y += dy / (pt.scale * UIState.map2D.zoom);
       dragX = e.clientX;
       dragY = e.clientY;
       drawMap();
@@ -4017,6 +4067,10 @@ def _build_dashboard_js() -> str:
     const prevScrollY = window.scrollY;
     MSA = normalizePayload(Object.assign({}, MSA, nextPayload));
     pairwiseDetailMap = buildPairwiseDetailMap(MSA);
+    const nwkPre = document.getElementById("newick-raw-pre");
+    if (nwkPre && MSA.phylotree) {
+      nwkPre.textContent = MSA.phylotree.newick || "";
+    }
     renderInputProfiles();
     rerenderThemeAwareVisuals(true);
     renderFeatureMapper();
@@ -4170,6 +4224,7 @@ def _build_dashboard_js() -> str:
         const regex = new RegExp(pat, "gi");
         let totalMatches = 0;
         MSA.sequences.forEach(function(seqObj) {
+          regex.lastIndex = 0;
           let m;
           while ((m = regex.exec(seqObj.aligned_sequence)) !== null) {
             totalMatches++;
@@ -4255,6 +4310,12 @@ def _build_dashboard_js() -> str:
       const colMeta = MSA.columns[mappedCol];
       const residues = {};
       MSA.sequences.forEach(function(s) { residues[s.id] = s.aligned_sequence[mappedCol]; });
+      if (!MSA.features || typeof MSA.features !== "object") {
+        MSA.features = { reference_id: refId, resolved_reference_id: refId, mapped_features: [] };
+      }
+      if (!Array.isArray(MSA.features.mapped_features)) {
+        MSA.features.mapped_features = [];
+      }
       MSA.features.mapped_features.push({
         name: featName,
         type: "user_projected",
@@ -4399,6 +4460,10 @@ def _validate_alignment_metrics_parity(
             f"metrics JSON has {len(metrics_seqs)}."
         )
     for idx, ((fa_id, _, fa_seq), m_seq) in enumerate(zip(aln_records, metrics_seqs)):
+        if not isinstance(m_seq, dict):
+            raise MSAValidationError(
+                f"Metrics JSON 'sequences' entry at index {idx} must be an object."
+            )
         m_id = str(m_seq.get("id", ""))
         m_aligned = str(m_seq.get("aligned_sequence", "")).upper()
         if fa_id != m_id or fa_seq.upper() != m_aligned:
@@ -4422,6 +4487,8 @@ def compile_dashboard(
     if metrics_data is None:
         if not alignment_path.is_file():
             raise FileNotFoundError(f"Aligned FASTA file not found: {alignment_path}")
+        if metrics_path.is_dir():
+            raise FileNotFoundError(f"Metrics JSON path is a directory, not a file: {metrics_path}")
         try:
             with metrics_path.open("r", encoding="utf-8-sig") as fh:
                 loaded_metrics = json.load(fh)
@@ -4436,6 +4503,17 @@ def compile_dashboard(
         for req_key in ("summary", "sequences", "columns", "identity_matrices"):
             if req_key not in loaded_metrics:
                 raise MSAValidationError(f"Metrics JSON missing required key '{req_key}'.")
+        if not isinstance(loaded_metrics["summary"], dict):
+            raise MSAValidationError("Metrics JSON 'summary' must be an object.")
+        if not isinstance(loaded_metrics["columns"], list) or not loaded_metrics["columns"]:
+            raise MSAValidationError("Metrics JSON 'columns' must be a non-empty list.")
+        if not isinstance(loaded_metrics["identity_matrices"], dict):
+            raise MSAValidationError("Metrics JSON 'identity_matrices' must be an object.")
+        for mat_key in ("sequence_ids", "global", "coverage"):
+            if mat_key not in loaded_metrics["identity_matrices"]:
+                raise MSAValidationError(
+                    f"Metrics JSON 'identity_matrices' missing required key '{mat_key}'."
+                )
         _validate_alignment_metrics_parity(alignment_path, loaded_metrics)
         metrics_data = loaded_metrics
 
@@ -4460,10 +4538,17 @@ def compile_dashboard(
         ).strip()
         tree_layout = compute_tree_layout(parse_newick(newick_str))
 
-    features_obj = metrics_data.get(
-        "features",
-        {"reference_id": None, "resolved_reference_id": None, "mapped_features": []},
-    )
+    raw_features_obj = metrics_data.get("features")
+    if raw_features_obj is None:
+        features_obj: Dict[str, Any] = {
+            "reference_id": None,
+            "resolved_reference_id": None,
+            "mapped_features": [],
+        }
+    elif isinstance(raw_features_obj, dict):
+        features_obj = raw_features_obj
+    else:
+        raise MSAValidationError("Metrics JSON 'features' must be an object or null.")
     system_theme = detect_host_system_theme()
     node_states = classify_sequence_nodes(
         sequences=metrics_data["sequences"],
@@ -4714,12 +4799,12 @@ def compile_dashboard(
               <button id="zoom-3d-in-btn" type="button" class="zoom-icon-btn" title="Zoom In 3D" aria-label="Zoom In 3D">+</button>
               <button id="reset-3d-view-btn" type="button" class="zoom-icon-btn zoom-fit-btn" title="Reset & Fit 3D View" aria-label="Reset 3D View">Fit</button>
             </div>
-            <button id="toggle-autorotate-btn" type="button" class="action-btn action-btn-secondary">Auto-Orbit</button>
+            <button id="toggle-autorotate-btn" type="button" class="action-btn action-btn-secondary" aria-pressed="false">Auto-Orbit</button>
           </div>
         </div>
         <div class="structural-split-grid">
           <div id="homology-3d-stage" class="viewport-stage">
-            <svg id="homology-3d-viewport" viewBox="0 0 640 440" preserveAspectRatio="xMidYMid meet">
+            <svg id="homology-3d-viewport" viewBox="0 0 640 440" preserveAspectRatio="xMidYMid meet" role="img" aria-label="3D Sequence Homology Network and Conservation Landscape">
 {initial_3d_svg}
             </svg>
             <div id="homology-3d-tooltip" class="viz-floating-tooltip hidden"></div>
@@ -4785,7 +4870,7 @@ def compile_dashboard(
           </div>
         </div>
         <div id="relationship-map-stage" class="viewport-stage">
-          <svg id="relationship-node-map-svg" viewBox="0 0 540 440" preserveAspectRatio="xMidYMid meet"></svg>
+          <svg id="relationship-node-map-svg" viewBox="0 0 540 440" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Interactive Relationship Node Map"></svg>
           <div id="relationship-map-tooltip" class="viz-floating-tooltip hidden"></div>
           <div class="viewport-hud">
             <span>Scroll: Focal Zoom | Drag Node: Move | Drag Canvas: Pan</span>

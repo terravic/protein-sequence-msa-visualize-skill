@@ -33,7 +33,7 @@ from scripts.analyze_msa import (
     project_functional_features,
     validate_aligned_records,
 )
-from scripts.generate_dashboard import compile_dashboard
+from scripts.generate_dashboard import compile_dashboard, detect_host_system_theme
 from scripts.msa_align import (
     MAX_FILE_SIZE_BYTES,
     MSAApiError,
@@ -44,6 +44,7 @@ from scripts.msa_align import (
     ensure_license_guard,
     execute_mock_alignment,
     format_fasta,
+    load_user_email,
     parse_fasta_records,
     submit_and_poll_ebi,
     validate_input_fasta,
@@ -58,6 +59,7 @@ from scripts.visualize_alignment import (
 from scripts.visualize_matrix import (
     compute_tree_layout,
     get_identity_cell_color,
+    load_newick_file,
     parse_newick,
     parse_pim_file,
     render_tree_svg,
@@ -634,3 +636,179 @@ def test_dashboard_xss_escaping_falsy_zero_and_csv_quoting(tmp_path: Path) -> No
             check=False,
         )
         assert run_probe.returncode == 0, run_probe.stderr
+
+
+def test_windows_theme_registry_path_and_svg_hit_coord_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    seen_keys: list[str] = []
+
+    class _FakeKey:
+        def __enter__(self) -> "_FakeKey":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    fake_winreg = types.SimpleNamespace(
+        HKEY_CURRENT_USER=object(),
+        OpenKey=lambda root, subkey: (seen_keys.append(subkey) or _FakeKey()),
+        QueryValueEx=lambda key, name: (0, 4),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "win32")
+        mp.setitem(sys.modules, "winreg", fake_winreg)
+        assert detect_host_system_theme() == "dark"
+    assert seen_keys == [r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"]
+
+    # Verify clientToSvgPoint handles xMidYMid meet horizontal letterboxing accurately
+    node_bin = shutil.which("node")
+    if node_bin:
+        from scripts.generate_dashboard import _build_dashboard_js
+
+        js_code = _build_dashboard_js()
+        fn_match = re.search(
+            r"function clientToSvgPoint\(svgEl, clientX, clientY, vbW, vbH\)\s*\{.*?\n  \}",
+            js_code,
+            flags=re.DOTALL,
+        )
+        assert fn_match is not None
+        probe = (
+            fn_match.group(0)
+            + "\n"
+            + "const fakeSvg = { getBoundingClientRect: () => ({ left: 100, top: 50, width: 800, height: 440 }) };\n"
+            + "const p = clientToSvgPoint(fakeSvg, 180, 50, 640, 440);\n"
+            + "if (Math.abs(p.x - 0) > 1e-6 || Math.abs(p.y - 0) > 1e-6 || Math.abs(p.scale - 1) > 1e-6) process.exit(2);\n"
+        )
+        chk = subprocess.run([node_bin, "-e", probe], text=True, capture_output=True, timeout=15, check=False)
+        assert chk.returncode == 0, chk.stderr
+
+
+def test_degenerate_newick_directory_guards_and_unmapped_feature_parity(tmp_path: Path) -> None:
+    # Degenerate Newick strings yield 0 real leaves and fail closed when require_leaves=True
+    for empty_nwk in (";", "();"):
+        nwk_file = tmp_path / "empty.dnd"
+        nwk_file.write_text(empty_nwk, encoding="utf-8")
+        layout = compute_tree_layout(parse_newick(empty_nwk))
+        assert layout["leaves"] == []
+        with pytest.raises(ValueError, match="contains no leaves"):
+            load_newick_file(nwk_file, require_leaves=True)
+
+    # Directory paths fail closed cleanly across file loaders
+    sub_dir = tmp_path / "a_directory"
+    sub_dir.mkdir()
+    with pytest.raises(MSAValidationError, match="not a regular file"):
+        validate_input_fasta(sub_dir)
+    with pytest.raises(FileNotFoundError, match="directory"):
+        analyze_alignment(sub_dir)
+    with pytest.raises(MSAValidationError, match="directory"):
+        load_features_spec(str(sub_dir))
+    with pytest.raises(FileNotFoundError, match="directory"):
+        parse_pim_file(sub_dir)
+    with pytest.raises(FileNotFoundError, match="directory"):
+        load_newick_file(sub_dir)
+
+    # Unmapped features on unresolved reference keep full schema and avoid "None" stringification
+    records = [("s1", "s1", "ACDEF"), ("s2", "s2", "ACDEF")]
+    cols, _, _ = compute_column_metrics(records)
+    projected = project_functional_features(
+        records,
+        cols,
+        {
+            "reference_id": "NO_SUCH_REF",
+            "features": [{"name": None, "type": None, "description": None, "position": 2}],
+        },
+    )
+    unmapped = projected["mapped_features"][0]
+    assert unmapped["status"] == "unmapped"
+    assert unmapped["name"] == "Unnamed Feature"
+    assert unmapped["type"] == "functional_site"
+    assert unmapped["description"] == ""
+    assert unmapped["conservation_state"] == "unmapped"
+    assert unmapped["residues_across_msa"] == {}
+
+
+def test_ebi_http_error_wrapping_dotenv_bom_and_metrics_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.msa_align as msa_align_mod
+    import scripts.visualize_alignment as vis_aln_mod
+
+    # Tuple import is present in visualize_alignment
+    assert hasattr(vis_aln_mod, "Tuple")
+
+    # Third-party HTTPError and status_code>=400 responses wrap into MSAApiError
+    class ThirdPartyErrResp:
+        status_code = 503
+        text = "Service Unavailable"
+
+        def raise_for_status(self) -> None:
+            raise RuntimeError("503 Server Error")
+
+    class ErrClient:
+        def post(self, url: str, data: dict) -> ThirdPartyErrResp:
+            return ThirdPartyErrResp()
+
+    with pytest.raises(MSAApiError, match="503 Server Error"):
+        submit_and_poll_ebi(">s1\nACD\n>s2\nACD\n", "a@b.org", http_client=ErrClient())
+
+    class StatusOnlyErrResp:
+        status_code = 500
+        text = "Internal Error"
+
+    class StatusOnlyClient:
+        def post(self, url: str, data: dict) -> StatusOnlyErrResp:
+            return StatusOnlyErrResp()
+
+    with pytest.raises(MSAApiError, match="HTTP 500"):
+        submit_and_poll_ebi(">s1\nACD\n>s2\nACD\n", "a@b.org", http_client=StatusOnlyClient())
+
+    # Duplicate sequence IDs in EBI /fa result fail closed with MSAApiError
+    class DupFastaClient:
+        def post(self, url: str, data: dict) -> object:
+            return type("R", (), {"status_code": 200, "text": "clustalo-R2026-dup"})()
+
+        def get(self, url: str) -> object:
+            if "/status/" in url:
+                return type("R", (), {"status_code": 200, "text": "FINISHED"})()
+            return type("R", (), {"status_code": 200, "text": ">dup\nACD\n>dup\nACD\n"})()
+
+    with pytest.raises(MSAApiError, match="Duplicate sequence identifier"):
+        submit_and_poll_ebi(">s1\nACD\n>s2\nACD\n", "a@b.org", http_client=DupFastaClient())
+
+    # load_user_email handles python-dotenv encoding="utf-8-sig" and swallows unreadable .env
+    env_file = tmp_path / ".env"
+    env_file.write_text("USER_EMAIL=bom@example.org\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("USER_EMAIL", raising=False)
+    captured_kwargs: list[dict] = []
+
+    def fake_dotenv_ok(path: Path, override: bool = False, encoding: str = "utf-8") -> bool:
+        captured_kwargs.append({"override": override, "encoding": encoding})
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")
+
+    monkeypatch.setattr(msa_align_mod, "_dotenv_load", fake_dotenv_ok)
+    assert load_user_email() is None
+    assert captured_kwargs and captured_kwargs[0]["encoding"] == "utf-8-sig"
+
+    # compile_dashboard rejects malformed metrics shapes and accepts null features cleanly
+    aln_fa = tmp_path / "aln.fa"
+    aln_fa.write_text(">s1\nACDEF\n>s2\nACDEF\n", encoding="utf-8")
+    bad_metrics = tmp_path / "bad_metrics.json"
+    bad_metrics.write_text(
+        json.dumps({"summary": None, "sequences": ["bad"], "columns": [], "identity_matrices": {}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(MSAValidationError, match="summary"):
+        compile_dashboard(aln_fa, bad_metrics, tmp_path / "out.html")
+
+    good_metrics_path = tmp_path / "good_metrics.json"
+    metrics_obj = analyze_alignment(aln_fa)
+    metrics_obj["features"] = None
+    good_metrics_path.write_text(json.dumps(metrics_obj), encoding="utf-8")
+    out_html = tmp_path / "null_feat_dash.html"
+    compile_dashboard(aln_fa, good_metrics_path, out_html, execution_mode="mock")
+    assert out_html.is_file()

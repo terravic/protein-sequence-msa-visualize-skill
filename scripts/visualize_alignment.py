@@ -28,7 +28,7 @@ import logging
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logging.basicConfig(
     level=logging.INFO,
@@ -403,7 +403,7 @@ def generate_alignment_component_html() -> str:
     </div>
   </div>
 
-  <div id="motif-match-banner" class="status-strip hidden"></div>
+  <div id="motif-match-banner" class="status-strip hidden" role="status" aria-live="polite"></div>
 
   <div class="msa-viewport-wrapper">
     <div id="msa-fixed-headers" class="msa-fixed-headers">
@@ -464,6 +464,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
+        if args.metrics.is_dir():
+            raise IsADirectoryError(args.metrics)
         with args.metrics.open("r", encoding="utf-8-sig") as fh:
             metrics_data = json.load(fh)
         if not isinstance(metrics_data, dict):

@@ -220,6 +220,21 @@ def test_visualize_cli_fail_closed_without_tracebacks(tmp_path: Path) -> None:
     assert proc_bad_aln.returncode != 0
     assert "Traceback" not in proc_bad_aln.stderr
 
+    # Degenerate leaf-less Newick "();" fails closed in visualize_matrix.py without traceback
+    empty_tree = tmp_path / "empty.dnd"
+    empty_tree.write_text("();\n", encoding="utf-8")
+    proc_empty_tree = _run_cli(
+        [
+            "scripts/visualize_matrix.py",
+            "--tree",
+            str(empty_tree),
+            "-o",
+            str(tmp_path / "empty_tree.svg"),
+        ]
+    )
+    assert proc_empty_tree.returncode != 0
+    assert "Traceback" not in proc_empty_tree.stderr
+
 
 def test_generate_dashboard_fail_closed_on_bad_pim_tree_and_alignment(tmp_path: Path) -> None:
     metrics_json = tmp_path / "metrics.json"
