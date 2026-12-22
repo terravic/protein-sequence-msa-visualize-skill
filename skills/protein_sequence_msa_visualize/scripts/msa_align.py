@@ -760,6 +760,74 @@ def execute_mock_alignment(
     return aligned_fasta, pim_json, newick_tree
 
 
+def _raise_for_ebi_status(resp: Any) -> None:
+    """Wrap HTTP 4xx/5xx responses or third-party HTTPError into MSAApiError."""
+    if hasattr(resp, "raise_for_status"):
+        try:
+            resp.raise_for_status()
+        except MSAApiError:
+            raise
+        except Exception as exc:
+            raise MSAApiError(f"EBI Clustal Omega HTTP error: {exc}") from exc
+        return
+    status_code = getattr(resp, "status_code", 200)
+    if isinstance(status_code, int) and status_code >= 400:
+        snippet = str(getattr(resp, "text", ""))[:300]
+        raise MSAApiError(f"HTTP {status_code} error from EBI endpoint: {snippet}")
+
+
+def _poll_ebi_job_status(
+    client: Any,
+    job_id: str,
+    quoted_job_id: str,
+    poll_interval: float,
+    timeout_seconds: float,
+) -> None:
+    """Poll EBI Clustal Omega job status until FINISHED or fail closed on error/timeout."""
+    status_url = f"{EBI_CLUSTALO_BASE_URL}/status/{quoted_job_id}"
+    start_ts = time.monotonic()
+    while True:
+        status_resp = client.get(status_url)
+        _raise_for_ebi_status(status_resp)
+        status = status_resp.text.strip().upper()
+        logger.info("Job %s status: %s", job_id, status)
+
+        if status == "FINISHED":
+            return
+        if status in _EBI_TERMINAL_ERROR_STATUSES:
+            raise MSAApiError(
+                f"EBI Clustal Omega job {job_id} terminated with status: {status}"
+            )
+        if status not in _EBI_TRANSIENT_STATUSES:
+            raise MSAApiError(
+                f"EBI Clustal Omega returned unexpected status for job {job_id}: {status[:120]!r}"
+            )
+        elapsed = time.monotonic() - start_ts
+        if elapsed >= timeout_seconds:
+            raise MSAApiError(
+                f"EBI Clustal Omega job {job_id} timed out after {timeout_seconds} seconds."
+            )
+        time.sleep(min(poll_interval, timeout_seconds - elapsed))
+
+
+def _fetch_optional_ebi_result(
+    client: Any,
+    quoted_job_id: str,
+    endpoint_suffix: str,
+    label: str,
+) -> str:
+    """Best-effort fetch of an optional EBI result endpoint (PIM or phylotree)."""
+    try:
+        resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/{endpoint_suffix}")
+        if getattr(resp, "status_code", 200) < 400:
+            candidate = resp.text.strip()
+            if candidate and not candidate.startswith("<"):
+                return resp.text
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        logger.warning("Could not retrieve optional %s endpoint: %s", label, exc)
+    return ""
+
+
 def submit_and_poll_ebi(
     raw_fasta: str,
     email: str,
@@ -782,36 +850,9 @@ def submit_and_poll_ebi(
         "outfmt": "fa",
     }
 
-    def _raise_for_status(resp: Any) -> None:
-        if hasattr(resp, "raise_for_status"):
-            try:
-                resp.raise_for_status()
-            except MSAApiError:
-                raise
-            except Exception as exc:
-                raise MSAApiError(f"EBI Clustal Omega HTTP error: {exc}") from exc
-            return
-        status_code = getattr(resp, "status_code", 200)
-        if isinstance(status_code, int) and status_code >= 400:
-            snippet = str(getattr(resp, "text", ""))[:300]
-            raise MSAApiError(
-                f"HTTP {status_code} error from EBI endpoint: {snippet}"
-            )
-
-    def _fetch_optional_result(endpoint_suffix: str, label: str) -> str:
-        try:
-            resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/{endpoint_suffix}")
-            if getattr(resp, "status_code", 200) < 400:
-                candidate = resp.text.strip()
-                if candidate and not candidate.startswith("<"):
-                    return resp.text
-        except Exception as exc:  # pragma: no cover - defensive fallback
-            logger.warning("Could not retrieve optional %s endpoint: %s", label, exc)
-        return ""
-
     logger.info("Submitting Clustal Omega job to %s (qps=%.1f)...", run_url, DEFAULT_QPS)
     run_resp = client.post(run_url, data=payload)
-    _raise_for_status(run_resp)
+    _raise_for_ebi_status(run_resp)
     job_id = run_resp.text.strip()
     if not job_id or not _EBI_JOB_ID_RE.fullmatch(job_id):
         raise MSAApiError(
@@ -820,33 +861,10 @@ def submit_and_poll_ebi(
     quoted_job_id = urllib.parse.quote(job_id, safe="")
     logger.info("Submitted EBI Clustal Omega job_id: %s", job_id)
 
-    status_url = f"{EBI_CLUSTALO_BASE_URL}/status/{quoted_job_id}"
-    start_ts = time.monotonic()
-    while True:
-        status_resp = client.get(status_url)
-        _raise_for_status(status_resp)
-        status = status_resp.text.strip().upper()
-        logger.info("Job %s status: %s", job_id, status)
-
-        if status == "FINISHED":
-            break
-        if status in _EBI_TERMINAL_ERROR_STATUSES:
-            raise MSAApiError(
-                f"EBI Clustal Omega job {job_id} terminated with status: {status}"
-            )
-        if status not in _EBI_TRANSIENT_STATUSES:
-            raise MSAApiError(
-                f"EBI Clustal Omega returned unexpected status for job {job_id}: {status[:120]!r}"
-            )
-        elapsed = time.monotonic() - start_ts
-        if elapsed >= timeout_seconds:
-            raise MSAApiError(
-                f"EBI Clustal Omega job {job_id} timed out after {timeout_seconds} seconds."
-            )
-        time.sleep(min(poll_interval, timeout_seconds - elapsed))
+    _poll_ebi_job_status(client, job_id, quoted_job_id, poll_interval, timeout_seconds)
 
     fa_resp = client.get(f"{EBI_CLUSTALO_BASE_URL}/result/{quoted_job_id}/fa")
-    _raise_for_status(fa_resp)
+    _raise_for_ebi_status(fa_resp)
     aligned_fasta = fa_resp.text
 
     try:
@@ -860,8 +878,8 @@ def submit_and_poll_ebi(
             f"EBI Clustal Omega returned malformed aligned FASTA for job {job_id}: {exc}"
         ) from exc
 
-    pim_text = _fetch_optional_result("pim", "PIM")
-    tree_text = _fetch_optional_result("phylotree", "phylotree")
+    pim_text = _fetch_optional_ebi_result(client, quoted_job_id, "pim", "PIM")
+    tree_text = _fetch_optional_ebi_result(client, quoted_job_id, "phylotree", "phylotree")
 
     if not pim_text or not tree_text:
         computed_pim = _compute_pim_from_aligned(aligned_records)

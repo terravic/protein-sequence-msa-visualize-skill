@@ -54,7 +54,8 @@ logging.basicConfig(
 logger = logging.getLogger("analyze_msa")
 
 STANDARD_AMINO_ACIDS = frozenset("ACDEFGHIKLMNPQRSTVWY")
-GAP_CHARS = frozenset("-. ")
+_GAP_STRIP_CHARS = "-. "
+GAP_CHARS = frozenset(_GAP_STRIP_CHARS)
 LOG2_20 = math.log2(20.0)
 
 BIOCHEMICAL_GROUPS: Dict[str, frozenset[str]] = {
@@ -171,16 +172,14 @@ def compute_column_metrics(
 
 def _nongap_bounds(seq: str) -> Tuple[int, int, int]:
     """Return (first_nongap_idx, last_nongap_idx, unaligned_length) for aligned sequence."""
-    first = -1
-    last = -1
-    count = 0
-    for idx, ch in enumerate(seq):
-        if ch not in GAP_CHARS:
-            if first == -1:
-                first = idx
-            last = idx
-            count += 1
-    return first, last, count
+    stripped_left = seq.lstrip(_GAP_STRIP_CHARS)
+    if not stripped_left:
+        return -1, -1, 0
+    seq_len = len(seq)
+    first = seq_len - len(stripped_left)
+    last = len(seq.rstrip(_GAP_STRIP_CHARS)) - 1
+    unaligned_len = seq_len - sum(seq.count(ch) for ch in _GAP_STRIP_CHARS)
+    return first, last, unaligned_len
 
 
 def compute_identity_matrices(
@@ -286,6 +285,32 @@ def _resolve_reference_sequence(
     return None
 
 
+def _resolve_features_json_text(stripped: str) -> str:
+    """Return raw JSON text from an inline JSON literal or an existing file path."""
+    if stripped.startswith(("{", "[")):
+        return stripped
+    candidate_path = Path(stripped)
+    try:
+        if candidate_path.is_dir():
+            raise MSAValidationError(
+                f"Features path '{stripped}' is a directory, not a JSON file."
+            )
+        if not candidate_path.is_file():
+            return stripped
+    except OSError:
+        return stripped
+    try:
+        return candidate_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise MSAValidationError(
+            f"Features file '{stripped}' is not valid UTF-8: {exc}"
+        ) from exc
+    except OSError as exc:
+        raise MSAValidationError(
+            f"Could not read features file '{stripped}': {exc}"
+        ) from exc
+
+
 def load_features_spec(features_arg: Optional[str]) -> Optional[Dict[str, Any]]:
     """Parse --features from either a JSON string or a JSON file path."""
     if not features_arg:
@@ -294,34 +319,7 @@ def load_features_spec(features_arg: Optional[str]) -> Optional[Dict[str, Any]]:
     if not stripped:
         return None
 
-    raw_json = stripped
-    if not stripped.startswith(("{", "[")):
-        is_dir = False
-        is_file = False
-        candidate_path: Optional[Path] = None
-        try:
-            candidate_path = Path(stripped)
-            is_dir = candidate_path.is_dir()
-            if not is_dir:
-                is_file = candidate_path.is_file()
-        except OSError:
-            candidate_path = None
-        if is_dir:
-            raise MSAValidationError(
-                f"Features path '{stripped}' is a directory, not a JSON file."
-            )
-        if is_file and candidate_path is not None:
-            try:
-                raw_json = candidate_path.read_text(encoding="utf-8-sig")
-            except UnicodeDecodeError as exc:
-                raise MSAValidationError(
-                    f"Features file '{stripped}' is not valid UTF-8: {exc}"
-                ) from exc
-            except OSError as exc:
-                raise MSAValidationError(
-                    f"Could not read features file '{stripped}': {exc}"
-                ) from exc
-
+    raw_json = _resolve_features_json_text(stripped)
     try:
         parsed = json.loads(raw_json)
     except json.JSONDecodeError as exc:
@@ -332,6 +330,18 @@ def load_features_spec(features_arg: Optional[str]) -> Optional[Dict[str, Any]]:
     if not isinstance(parsed, dict):
         raise MSAValidationError("--features JSON root must be an object.")
     return parsed
+
+
+def _extract_feature_meta(feat: Dict[str, Any], default_name: str) -> Tuple[str, str, str]:
+    """Return normalized (name, type, description) strings for a feature entry."""
+    raw_name = feat.get("name")
+    raw_type = feat.get("type")
+    raw_desc = feat.get("description")
+    return (
+        default_name if raw_name is None else str(raw_name),
+        "functional_site" if raw_type is None else str(raw_type),
+        "" if raw_desc is None else str(raw_desc),
+    )
 
 
 def project_functional_features(
@@ -366,13 +376,11 @@ def project_functional_features(
         default_name: str,
         err_msg: str,
     ) -> Dict[str, Any]:
-        raw_name = feat.get("name")
-        raw_type = feat.get("type")
-        raw_desc = feat.get("description")
+        name, feat_type, desc = _extract_feature_meta(feat, default_name)
         return {
-            "name": default_name if raw_name is None else str(raw_name),
-            "type": "functional_site" if raw_type is None else str(raw_type),
-            "description": "" if raw_desc is None else str(raw_desc),
+            "name": name,
+            "type": feat_type,
+            "description": desc,
             "unaligned_position": feat.get("position"),
             "alignment_column_index": None,
             "alignment_column_position": None,
@@ -409,27 +417,28 @@ def project_functional_features(
 
     mapped_list: List[Dict[str, Any]] = []
     for feat in raw_features:
-        raw_name = feat.get("name")
-        raw_type = feat.get("type")
-        raw_desc = feat.get("description")
-        name = "Functional Site" if raw_name is None else str(raw_name)
-        feat_type = "functional_site" if raw_type is None else str(raw_type)
-        desc = "" if raw_desc is None else str(raw_desc)
         pos = feat.get("position")
-
         if isinstance(pos, bool) or not isinstance(pos, int):
-            err_msg_opt: Optional[str] = f"Invalid position {pos!r}: must be a positive integer."
-        elif pos not in unaligned_to_col:
-            err_msg_opt = (
-                f"Position {pos} is out of bounds for reference '{ref_id}' "
-                f"(unaligned length {unaligned_counter})."
+            mapped_list.append(
+                _unmapped_record(
+                    feat,
+                    "Functional Site",
+                    f"Invalid position {pos!r}: must be a positive integer.",
+                )
             )
-        else:
-            err_msg_opt = None
-        if err_msg_opt is not None:
-            mapped_list.append(_unmapped_record(feat, "Functional Site", err_msg_opt))
+            continue
+        if pos not in unaligned_to_col:
+            mapped_list.append(
+                _unmapped_record(
+                    feat,
+                    "Functional Site",
+                    f"Position {pos} is out of bounds for reference '{ref_id}' "
+                    f"(unaligned length {unaligned_counter}).",
+                )
+            )
             continue
 
+        name, feat_type, desc = _extract_feature_meta(feat, "Functional Site")
         col_idx = unaligned_to_col[pos]
         col_meta = columns[col_idx]
         ref_aa = ref_aligned_seq[col_idx]

@@ -381,16 +381,17 @@ def compute_tree_layout(root: Dict[str, Any]) -> Dict[str, Any]:
     leaf_counter = 0
     max_dist = 0.0
 
-    # Explicit stack frames: (node, parent_dist, is_root, children_processed)
-    stack: List[Tuple[Dict[str, Any], float, bool, bool]] = [(root, 0.0, True, False)]
+    # Stack frames: (node, parent_dist); parent_dist is None on post-visit
+    stack: List[Tuple[Dict[str, Any], Optional[float]]] = [(root, 0.0)]
     while stack:
-        node, parent_dist, is_root, visited = stack.pop()
+        node, parent_dist = stack.pop()
         children = node.get("children", [])
-        if visited:
+        if parent_dist is None:
             y_pos = sum(float(child["y_pos"]) for child in children) / len(children)
             node["y_pos"] = round(y_pos, 4)
             node["is_leaf"] = False
             continue
+        is_root = node is root
         is_empty_root = bool(node.pop("_empty", False))
         if is_root:
             effective_len = 0.0
@@ -412,9 +413,9 @@ def compute_tree_layout(root: Dict[str, Any]) -> Dict[str, Any]:
                 node["is_leaf"] = True
                 leaves.append(str(node.get("name", f"Leaf_{leaf_counter}")))
         else:
-            stack.append((node, parent_dist, is_root, True))
+            stack.append((node, None))
             for child in reversed(children):
-                stack.append((child, cum_x, False, False))
+                stack.append((child, cum_x))
 
     return {
         "root": root,
